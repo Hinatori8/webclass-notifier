@@ -1,7 +1,7 @@
 // Optional: change notification settings from Discord with a bot of your own.
 // The extension reads new messages in the notification channel with the bot token (REST, no gateway),
 // so a reply such as "外す 3 5" takes effect within about 30 seconds (instantly while the gateway is connected).
-import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, MAX_LIST_DAYS, parseListDays, normalizeSettings, validWebhook, validBotToken, postWebhook } from './assignment-notify.js';
+import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, MAX_LIST_DAYS, parseListDays, parseKeywords, normalizeSettings, validWebhook, validBotToken, postWebhook } from './assignment-notify.js';
 import { splitCourseName } from './course-name.js';
 
 export const COMMAND_ALARM = 'webclass-discord-commands';
@@ -9,7 +9,8 @@ export const COMMAND_INTERVAL_MINUTES = 0.5;
 export const COMMAND_STATE_KEY = 'discordCommandState';
 const API = 'https://discord.com/api/v10';
 
-// Commands: !help, !list, !off 3 5, !on 3, !off all, !on all, !todo, !days 30, !days all, !days.
+// Commands: !help, !list, !off 3 5, !on 3, !off all, !on all, !todo, !days 30, !days all, !days,
+// !ignore 授業アンケート, !unignore 授業アンケート, !ignore.
 // NFKC turns full-width "！", digits and spaces into ASCII, so either input mode works; "!" is optional.
 // The earlier Japanese words (通知設定, 外す, 戻す, 課題, 使い方) still work as aliases.
 export function parseCommand(text) {
@@ -17,6 +18,14 @@ export function parseCommand(text) {
   if (/^(?:list|ls|通知設定|設定|コース|コース一覧)$/i.test(t)) return { type: 'courses' };
   if (/^(?:todo|課題|課題一覧|未提出|一覧)$/i.test(t)) return { type: 'pending' };
   if (/^(?:help|h|\?|ヘルプ|使い方)$/i.test(t)) return { type: 'help' };
+  // !ignore <words> / !unignore <words> / !ignore (show the list).
+  const g = t.match(/^(ignore|除外ワード|unignore|除外ワード解除)(?:\s+(.*))?$/i);
+  if (g) {
+    const words = parseKeywords(g[2] || '');
+    const remove = /^(?:unignore|除外ワード解除)$/i.test(g[1]);
+    if (remove && !words.length) return null;
+    return { type: 'ignore', words, remove };
+  }
   // !days 30 / !days all / !days (show the current value). Anything else after it is not a command.
   const d = t.match(/^(?:days?|日数|表示日数|期間)(?:\s+(.*))?$/i);
   if (d) {
@@ -57,11 +66,19 @@ export const HELP_EMBED = Object.freeze({
     '`!on 3` … 3番のコースを通知する',
     '`!off all` / `!on all` … まとめて切り替え',
     '`!todo` … 未提出の課題の一覧',
+    '`!ignore 授業アンケート` … 名前にこの言葉を含む課題を一覧と通知から外す（`!unignore 授業アンケート` で戻す、`!ignore` で今の一覧）',
     '`!days 30` … `!todo` などの一覧に、締め切りまで30日以内の課題だけを出す（初期値は14日。`!days all` ですべて、`!days` で今の設定）',
     '`!help` … この使い方',
     '番号は最後に `!list` で表示した番号です。全角・半角、スペース・カンマ区切りのどれでも大丈夫です。'
   ].join('\n')
 });
+
+export function ignoreMessage(words, command = {}) {
+  const list = words.length ? words.map(w => `「${w}」`).join('') : '（なし）';
+  const head = !command.words?.length ? '🙈 名前にこれらの言葉を含む課題は、一覧と通知に出しません'
+    : command.remove ? '🙈 除外する言葉を外しました。今の一覧' : '🙈 除外する言葉を追加しました。今の一覧';
+  return `${head}：${list}\n\`!ignore 言葉\` で追加、\`!unignore 言葉\` で外せます。`.slice(0, 1900);
+}
 
 export function daysMessage(days, command = {}) {
   const now = days ? `締め切りまで${days}日以内の課題` : 'すべての未提出の課題';
@@ -127,6 +144,15 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
       handled++;
       const current = normalizeSettings((await storage.get(NOTIFY_SETTINGS_KEY))[NOTIFY_SETTINGS_KEY]);
       if (command.type === 'help') { await postWebhook(fetchFn, current.webhookUrl, { embeds: [HELP_EMBED] }, wait); continue; }
+      if (command.type === 'ignore') {
+        if (command.words.length) {
+          const key = w => w.normalize('NFKC').replace(/\s+/g, '').toLowerCase(), drop = new Set(command.words.map(key));
+          current.ignoredKeywords = command.remove ? current.ignoredKeywords.filter(w => !drop.has(key(w))) : parseKeywords([...current.ignoredKeywords, ...command.words]);
+          await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings(current) });
+        }
+        await postWebhook(fetchFn, current.webhookUrl, { content: ignoreMessage(current.ignoredKeywords, command) }, wait);
+        continue;
+      }
       if (command.type === 'days') {
         if (command.days !== null) {
           current.listDays = command.days;

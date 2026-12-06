@@ -183,3 +183,21 @@ test('!days changes how far ahead the list goes', async () => {
   assert.match(s.posts[2].content, /すべての未提出の課題/);
   assert.match(daysMessage(14, { days: null, invalid: true }), /1〜365/);
 });
+
+test('!ignore adds, !unignore removes, !ignore alone shows the words', async () => {
+  assert.deepEqual(parseCommand('!ignore 授業アンケート'), { type: 'ignore', words: ['授業アンケート'], remove: false });
+  assert.deepEqual(parseCommand('!ignore'), { type: 'ignore', words: [], remove: false });
+  assert.equal(parseCommand('!unignore'), null);
+  const s = setup();
+  const commands = createDiscordCommands({ storage: s.storage, fetch: s.fetch, notifier: s.notifier, wait: async () => {} });
+  await commands.poll();
+  s.push({ id: '101', content: '!ignore 学修行動調査', author: { bot: false } });
+  s.push({ id: '102', content: '!unignore 授業評価', author: { bot: false } });
+  s.push({ id: '103', content: '!ignore', author: { bot: false } });
+  await commands.poll();
+  const words = s.values[NOTIFY_SETTINGS_KEY].ignoredKeywords;
+  assert.ok(words.includes('学修行動調査'));
+  assert.ok(!words.includes('授業評価'));
+  assert.match(s.posts[0].content, /追加しました.*「学修行動調査」/);
+  assert.match(s.posts[2].content, /一覧と通知に出しません/);
+});

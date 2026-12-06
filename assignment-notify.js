@@ -7,7 +7,9 @@ export const NOTIFY_STATE_KEY = 'assignmentNotifyState';
 export const NOTIFY_ALARM = 'webclass-assignment-check';
 export const NOTIFY_INTERVAL_MINUTES = 30;
 export const DEFAULT_SITE = 'https://webclass.tcu.ac.jp/webclass/';
-export const NOTIFY_DEFAULTS = Object.freeze({ site: DEFAULT_SITE, webhookUrl: '', botToken: '', publish: true, remind: true, remindHours: [72, 24, 3], listDays: 14, excludedCourses: [] });
+export const NOTIFY_DEFAULTS = Object.freeze({ site: DEFAULT_SITE, webhookUrl: '', botToken: '', publish: true, remind: true, remindHours: [72, 24, 3], listDays: 14, excludedCourses: [],
+  // Course evaluation surveys appear in every course at the end of a term; they are not assignments.
+  ignoredKeywords: ['授業評価', '授業アンケート', '授業改善', '授業に関するアンケート', '授業についてのアンケート'] });
 export const MAX_LIST_DAYS = 365;
 const HOUR = 3600e3, JST = 9 * HOUR;
 const API_PATH = 'ip_mods.php/plugin/score_summary_table/';
@@ -45,6 +47,17 @@ export function parseListDays(value) {
   const n = Number(t);
   return n <= MAX_LIST_DAYS ? n : null;
 }
+const keywordKey = text => String(text).normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+export function parseKeywords(value) {
+  const list = (Array.isArray(value) ? value : String(value ?? '').split(/[,、，\n]+/)).map(k => String(k).normalize('NFKC').trim()).filter(Boolean).map(k => k.slice(0, 50));
+  const seen = new Set();
+  return list.filter(k => !seen.has(keywordKey(k)) && seen.add(keywordKey(k))).slice(0, 30);
+}
+// Assignments whose name contains one of the keywords (width, case and spaces ignored) are left out everywhere.
+export function isIgnored(a, settings) {
+  const name = keywordKey(a?.name || '');
+  return (settings.ignoredKeywords || []).some(k => keywordKey(k) && name.includes(keywordKey(k)));
+}
 export function normalizeSettings(value = {}) {
   const hours = parseHours(value.remindHours ?? NOTIFY_DEFAULTS.remindHours);
   return {
@@ -56,6 +69,7 @@ export function normalizeSettings(value = {}) {
     autoLogin: value.autoLogin !== false,
     remindHours: hours.length ? hours : [...NOTIFY_DEFAULTS.remindHours],
     listDays: parseListDays(value.listDays) ?? NOTIFY_DEFAULTS.listDays,
+    ignoredKeywords: Array.isArray(value.ignoredKeywords) ? parseKeywords(value.ignoredKeywords) : [...NOTIFY_DEFAULTS.ignoredKeywords],
     excludedCourses: Array.isArray(value.excludedCourses) ? [...new Set(value.excludedCourses.filter(id => typeof id === 'string' && id))].slice(0, 500) : []
   };
 }
@@ -283,7 +297,7 @@ export function duplicateFiles(a) {
 
 export function pendingAssignments(assignments, settings, now) {
   const muted = new Set(settings.excludedCourses || []);
-  return assignments.filter(a => a.mine && !a.submitted && !muted.has(a.courseId) && (!a.start || a.start <= now) && (!a.end || a.end > now))
+  return assignments.filter(a => a.mine && !a.submitted && !muted.has(a.courseId) && !isIgnored(a, settings) && (!a.start || a.start <= now) && (!a.end || a.end > now))
     .sort((x, y) => (x.end ?? Infinity) - (y.end ?? Infinity));
 }
 
@@ -305,7 +319,8 @@ export function planNotifications(assignments, previous = {}, settings, now) {
   for (const a of assignments) {
     if (!a.mine) continue;
     // Excluded courses are tracked silently, so turning them back on does not replay old assignments.
-    const quiet = muted.has(a.courseId);
+    // Ignored names (course evaluation surveys) are tracked the same way.
+    const quiet = muted.has(a.courseId) || isIgnored(a, settings);
     if (a.start && a.start > now) continue; // Not open yet: notify when it opens.
     if (a.end && a.end <= now) continue;
     const isNew = !state.published[a.id];
@@ -371,9 +386,9 @@ export function inTerm(course, now) {
   return now >= at(window[0], false) && now <= at(window[1], true);
 }
 export const ACTIVE_DAYS = 14;
-export function courseSummary(courses, assignments, now) {
+export function courseSummary(courses, assignments, now, settings = {}) {
   return courses.map(c => {
-    const mine = assignments.filter(a => a.courseId === c.id && a.mine);
+    const mine = assignments.filter(a => a.courseId === c.id && a.mine && !isIgnored(a, settings));
     const pending = mine.filter(a => !a.submitted && (!a.start || a.start <= now) && (!a.end || a.end > now)).length;
     // An unsubmitted assignment still to come or still open keeps the course listed (submitted ones do not).
     const upcoming = mine.some(a => !a.submitted && ((a.start && a.start > now) || (a.end && a.end > now)));
@@ -547,7 +562,7 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
     try { await send(settings.webhookUrl, buildEmbeds(events, { site, now: time })); }
     catch (error) { return status({ ok: false, error: error.message }, { ...state, loginNotified: false }); }
     const pending = pendingAssignments(assignments, settings, time).length;
-    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time) }, { ...next, loginNotified: false, accessNotified: false, reloginAt: undefined });
+    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time, settings) }, { ...next, loginNotified: false, accessNotified: false, reloginAt: undefined });
   }
   async function sendList() {
     const result = await check(); // One collection serves both the regular check and the list.

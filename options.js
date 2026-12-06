@@ -1,6 +1,6 @@
 // Options page: settings, course selection and status.
 import { compareVersions, REPOSITORY_URL } from './update-check.js';
-import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, normalizeSite, siteOrigins, validWebhook, validBotToken, parseHours, parseListDays, MAX_LIST_DAYS } from './assignment-notify.js';
+import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, normalizeSite, siteOrigins, validWebhook, validBotToken, parseHours, parseListDays, MAX_LIST_DAYS, parseKeywords } from './assignment-notify.js';
 import { splitCourseName } from './course-name.js';
 import { DISCORD_API_ORIGINS } from './discord-commands.js';
 
@@ -31,6 +31,7 @@ function render(settings) {
   $('notify-autologin').checked = settings.autoLogin;
   $('notify-hours').value = settings.remindHours.join(', ');
   $('notify-list-days').value = String(settings.listDays);
+  $('notify-ignored').value = settings.ignoredKeywords.join(', ');
   renderCourses(); renderDiscord();
 }
 function renderCourses() {
@@ -82,7 +83,7 @@ async function save() {
   if (!hours.length) throw Error('通知のタイミングは「72, 24, 3」のように時間で入力してください。');
   const listDays = parseListDays($('notify-list-days').value);
   if (listDays === null) throw Error(`一覧に出す課題の日数は0〜${MAX_LIST_DAYS}で入力してください（0はすべて）。`);
-  const settings = normalizeSettings({ ...current, site, webhookUrl, botToken, publish: $('notify-publish').checked, remind: $('notify-remind').checked, autoLogin: $('notify-autologin').checked, remindHours: hours, listDays });
+  const settings = normalizeSettings({ ...current, site, webhookUrl, botToken, publish: $('notify-publish').checked, remind: $('notify-remind').checked, autoLogin: $('notify-autologin').checked, remindHours: hours, listDays, ignoredKeywords: parseKeywords($('notify-ignored').value) });
   await api.storage.local.set({ [NOTIFY_SETTINGS_KEY]: settings });
   render(settings);
   return settings;
@@ -126,7 +127,7 @@ api.storage.local.get([NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, 'discordGatewaySta
 api.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes[NOTIFY_STATE_KEY]) renderState(changes[NOTIFY_STATE_KEY].newValue);
-  if (changes[NOTIFY_SETTINGS_KEY]) { current = normalizeSettings(changes[NOTIFY_SETTINGS_KEY].newValue); $('notify-list-days').value = String(current.listDays); }
+  if (changes[NOTIFY_SETTINGS_KEY]) { current = normalizeSettings(changes[NOTIFY_SETTINGS_KEY].newValue); $('notify-list-days').value = String(current.listDays); $('notify-ignored').value = current.ignoredKeywords.join(', '); }
   if (changes.discordGatewayStatus) { gatewayStatus = changes.discordGatewayStatus.newValue; renderDiscord(); }
   if (changes.discordCommandState) { commandState = changes.discordCommandState.newValue; renderDiscord(); }
 });

@@ -1,1 +1,1 @@
-{"name":"webclass-notifier","version":"0.3.0","private":true,"type":"module","description":"WebClassの課題をDiscordに通知する非公式のChrome拡張機能","scripts":{"test":"node --test tests/*.test.js"}}
+{"name":"webclass-notifier","version":"0.4.0","private":true,"type":"module","description":"WebClassの課題をDiscordに通知する非公式のChrome拡張機能","scripts":{"test":"node --test tests/*.test.js"}}

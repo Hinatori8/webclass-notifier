@@ -475,3 +475,22 @@ test('the summary list leaves out deadlines further than listDays (default 14), 
   const [empty] = buildEmbeds([{ kind: 'summary', ...listedAssignments([far], settings, now) }], { site: SITE, now });
   assert.match(empty.description, /^締め切りが14日以内の未提出の課題はありません。/);
 });
+
+import { isIgnored, parseKeywords, courseSummary } from '../assignment-notify.js';
+
+test('course evaluation surveys are not treated as assignments', () => {
+  const survey = x => a(x, { name: '2026年度後期 授業 アンケート', end: now + 2 * 3600e3 });
+  assert.equal(isIgnored(survey('s'), settings), true, 'spaces and width are ignored');
+  assert.equal(isIgnored(a('x', { name: '授業評価アンケート（後期後半）' }), settings), true);
+  assert.equal(isIgnored(a('x', { name: '04-4 第4回振り返りと質問' }), settings), false);
+  assert.deepEqual(normalizeSettings({ ignoredKeywords: [] }).ignoredKeywords, [], 'the user may clear the list');
+  assert.deepEqual(parseKeywords('授業アンケート、 ｱﾝｹｰﾄ, アンケート'), ['授業アンケート', 'アンケート']);
+  let r = planNotifications([a('1'), survey('s1')], {}, settings, now);
+  assert.deepEqual(r.events[0].assignments.map(x => x.id), ['1']);
+  r = planNotifications([a('1'), survey('s1'), survey('s2')], r.state, settings, now + 60e3);
+  assert.deepEqual(r.events, [], 'no publish or reminder for a survey');
+  const summary = courseSummary([{ id: 'c1', name: 'c', year: 2026, semester: 6, lastActivity: null }], [a('1'), survey('s1')], now, settings);
+  assert.equal(summary[0].pending, 1);
+  r = planNotifications([a('1'), survey('s1'), survey('s2')], r.state, normalizeSettings({ webhookUrl: HOOK, ignoredKeywords: [] }), now + 120e3);
+  assert.deepEqual(r.events, [], 'clearing the list does not announce old surveys');
+});
