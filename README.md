@@ -1,6 +1,9 @@
-# WebClass 課題通知
+# WebClass 課題通知（β版）
 
 WebClass の課題を Discord に通知する Chrome 拡張機能です。
+
+> [!NOTE]
+> **β版です。** 動作の確認はまだ限られた環境（東京都市大学の WebClass）だけで、仕様や設定項目は今後変わることがあります。不具合や要望は、[ご意見・ご要望フォーム](https://docs.google.com/forms/d/e/1FAIpQLSdn3ahdWfQVcZMY6WUuo-XOyOZHbMuI9kCSsLwMjm1p8LkCvA/viewform)から教えてください。
 
 > [!IMPORTANT]
 > 非公式のツールです。WebClass の開発元や大学とは関係ありません。利用は自己責任でお願いします。
@@ -73,6 +76,13 @@ WebClass の課題を Discord に通知する Chrome 拡張機能です。
 - 問の数は、その課題を一度開いて記録ができてからでないとわかりません。
 - 同じファイルかどうかは、名前・拡張子・容量で判断しています。
 - レポート以外（アンケート・テストなど）は、WebClass の実施記録で提出済みと判断します。
+
+## ご意見・ご要望
+
+不具合の報告、機能の要望、使い方の質問は **[ご意見・ご要望フォーム](https://docs.google.com/forms/d/e/1FAIpQLSdn3ahdWfQVcZMY6WUuo-XOyOZHbMuI9kCSsLwMjm1p8LkCvA/viewform)** から送ってください（ログイン不要・メールアドレスは収集しません）。
+
+- 不具合の場合は、起きた状況（いつ・どの画面で・何をしたら起きたか）と拡張機能のバージョンを書いてもらえると助かります。バージョンは設定画面のタイトル横か `chrome://extensions` で確認できます。
+- 学籍番号・パスワード・Discord の Webhook URL・bot のトークンは書かないでください。
 
 ## 開発
 

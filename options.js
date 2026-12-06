@@ -4,6 +4,7 @@ import { splitCourseName } from './course-name.js';
 import { DISCORD_API_ORIGINS } from './discord-commands.js';
 
 const api = chrome;
+try { document.getElementById('version').textContent = 'v' + api.runtime.getManifest().version; } catch {}
 const $ = id => document.getElementById(id);
 const status = text => { $('notify-status').textContent = text; };
 const time = ms => new Date(ms).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });

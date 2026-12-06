@@ -18,3 +18,5 @@ button{padding:9px 14px;border-radius:8px;border:1px solid var(--line);backgroun
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.5;cursor:wait}
 .status{min-height:1.5em;margin:10px 0 0;font-weight:600}code{font-size:.92em}
 @media(max-width:620px){.row{grid-template-columns:1fr;gap:8px}}
+.beta{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:#e5484d;color:#fff;font-size:12px;vertical-align:middle}
+.version{color:var(--muted);font-size:13px;font-weight:400}.lead a{color:var(--accent)}
