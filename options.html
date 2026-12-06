@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebClass 課題通知 — 設定</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<main>
+  <header>
+    <img src="icons/icon-128.png" width="48" height="48" alt="">
+    <div><h1>WebClass 課題通知</h1><p class="lead">WebClassの課題をDiscordに通知します。非公式のツールで、WebClassや大学とは関係ありません。</p></div>
+  </header>
+  <form id="notify-form" novalidate>
+    <section>
+      <h2>はじめに</h2>
+      <ol class="steps">
+        <li>WebClassのURLを確かめ、DiscordのWebhook URLを貼って「保存」を押します（WebClassへのアクセスの許可を求められたら許可します）。</li>
+        <li>ChromeでWebClassを開いてログインします。</li>
+        <li>「テスト送信」→「今すぐ確認」の順に押します。未提出の課題の一覧がDiscordに届けば完了です。</li>
+      </ol>
+    </section>
+    <section>
+      <h2>接続先</h2>
+      <label class="row"><span><b>WebClassのURL</b><small>ログイン後のトップページのURL（例：https://webclass.example.ac.jp/webclass/）</small></span>
+        <input id="notify-site" type="url" autocomplete="off" spellcheck="false" required></label>
+      <label class="row"><span><b>DiscordのWebhook URL</b><small>通知を送るチャンネルの「連携サービス → ウェブフック」で作成。この拡張機能の中にだけ保存されます。</small></span>
+        <input id="notify-webhook" type="url" autocomplete="off" spellcheck="false" placeholder="https://discord.com/api/webhooks/…"></label>
+    </section>
+    <section>
+      <h2>通知</h2>
+      <label class="row switch"><span><b>課題が公開されたら通知</b><small>受付開始になった未提出の課題を1回通知します。</small></span><input id="notify-publish" type="checkbox" checked></label>
+      <label class="row switch"><span><b>締め切り前に通知（未提出のみ）</b><small>下で指定した時間に、まだ提出していない課題を通知します。</small></span><input id="notify-remind" type="checkbox" checked></label>
+      <label class="row"><span><b>締め切りの何時間前に通知するか</b><small>カンマ区切り。例：72, 24, 3（3日前・前日・3時間前）</small></span>
+        <input id="notify-hours" type="text" inputmode="decimal" autocomplete="off" value="72, 24, 3"></label>
+      <div class="row block"><span><b id="notify-courses-label">通知するコース</b><small>チェックを外したコースの課題は通知しません。変更はすぐに保存されます。</small></span>
+        <div id="notify-courses" class="courses" role="group" aria-labelledby="notify-courses-label"><p class="help">「今すぐ確認」を押すとコースが表示されます。</p></div></div>
+    </section>
+    <details>
+      <summary>Discordからの操作（上級者向け・任意）</summary>
+      <p class="help">自分でDiscordのbotを作り、そのトークンを入れると、通知先のチャンネルで <code>!list</code>・<code>!off 3</code>・<code>!on 3</code>・<code>!todo</code>・<code>!help</code> が使えます。botには「Message Content Intent」と、チャンネルの「メッセージを見る」「メッセージ履歴を読む」の権限が必要です。トークンはパスワードと同じ扱いで、他人に見せないでください。</p>
+      <label class="row"><span><b>Botトークン</b><small>Developer Portal の Bot タブで発行したもの</small></span>
+        <input id="notify-bot-token" type="password" autocomplete="off" spellcheck="false"></label>
+      <p id="notify-discord" class="help"></p>
+      <p><button id="notify-discord-access" type="button" hidden>Discordへのアクセスを許可</button></p>
+    </details>
+    <div class="actions">
+      <button id="notify-test" type="button">テスト送信</button>
+      <button id="notify-check" type="button">今すぐ確認</button>
+      <button id="notify-list" type="button">一覧を送る</button>
+      <button id="notify-save" class="primary" type="submit">保存</button>
+    </div>
+    <p id="notify-status" class="status" role="status"></p>
+    <p id="notify-last" class="help"></p>
+  </form>
+</main>
+<script type="module" src="options.js"></script>
+</body>
+</html>

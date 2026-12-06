@@ -1,0 +1,20 @@
+:root{color-scheme:light dark;--ink:#1f2933;--muted:#5f6b7a;--line:#d9dee5;--bg:#f5f7fa;--card:#fff;--accent:#3d5a80}
+@media(prefers-color-scheme:dark){:root{--ink:#e6e9ee;--muted:#a3adba;--line:#36404d;--bg:#15191f;--card:#1d232b;--accent:#7aa2d6}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+main{max-width:760px;margin:0 auto;padding:32px 20px 64px}
+header{display:flex;gap:14px;align-items:center;margin-bottom:18px}h1{font-size:22px;margin:0}.lead{margin:2px 0 0;color:var(--muted);font-size:13px}
+section,details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 18px 10px;margin:14px 0}
+h2{font-size:15px;margin:12px 0 4px}summary{cursor:pointer;font-weight:600;padding:10px 0}
+.steps{margin:6px 0 8px;padding-left:20px}.steps li{margin:4px 0}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:16px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}.row.switch{grid-template-columns:1fr auto}.row.block{display:block}
+.row b{display:block}.row small,.help{display:block;color:var(--muted);font-size:12.5px}
+input[type=url],input[type=text],input[type=password]{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+input[type=checkbox]{width:20px;height:20px}
+.courses{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px 16px;margin-top:10px}
+.course{display:flex;gap:8px;align-items:flex-start;font-size:14px}.course small{color:var(--muted)}.pending{color:#b25b00;font-weight:600}
+.actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:16px}
+button{padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:inherit;font:inherit;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.5;cursor:wait}
+.status{min-height:1.5em;margin:10px 0 0;font-weight:600}code{font-size:.92em}
+@media(max-width:620px){.row{grid-template-columns:1fr;gap:8px}}

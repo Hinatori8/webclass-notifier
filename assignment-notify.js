@@ -1,0 +1,530 @@
+// WebClass 課題通知: Discord notifications for WebClass assignments.
+// Data comes from the student's own "課題実施状況一覧" API, fetched with the browser's WebClass session.
+import { splitCourseName } from './course-name.js';
+
+export const NOTIFY_SETTINGS_KEY = 'notifySettings';
+export const NOTIFY_STATE_KEY = 'assignmentNotifyState';
+export const NOTIFY_ALARM = 'webclass-assignment-check';
+export const NOTIFY_INTERVAL_MINUTES = 30;
+export const DEFAULT_SITE = 'https://webclass.tcu.ac.jp/webclass/';
+export const NOTIFY_DEFAULTS = Object.freeze({ site: DEFAULT_SITE, webhookUrl: '', botToken: '', publish: true, remind: true, remindHours: [72, 24, 3], excludedCourses: [] });
+const HOUR = 3600e3, JST = 9 * HOUR;
+const API_PATH = 'ip_mods.php/plugin/score_summary_table/';
+
+export class LoginRequiredError extends Error {}
+
+export function validWebhook(url) {
+  return typeof url === 'string' && /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url.trim());
+}
+export function validBotToken(token) {
+  return typeof token === 'string' && /^[\w-]{20,}\.[\w-]{5,}\.[\w-]{25,}$/.test(token.trim());
+}
+// The WebClass top URL, normalized to end with "/". Only https (or localhost for tests).
+export function normalizeSite(value) {
+  try {
+    const u = new URL(String(value || '').trim());
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(u.hostname))) return '';
+    if (u.username || u.password) return '';
+    u.search = ''; u.hash = '';
+    if (!u.pathname.endsWith('/')) u.pathname += '/';
+    return u.href;
+  } catch { return ''; }
+}
+export const siteOrigins = site => [new URL(site).origin + '/*'];
+export function parseHours(value) {
+  const list = (Array.isArray(value) ? value : String(value ?? '').split(/[,\s、，]+/))
+    .map(Number).filter(n => Number.isFinite(n) && n > 0 && n <= 24 * 30);
+  return [...new Set(list.map(n => Math.round(n * 100) / 100))].sort((a, b) => b - a).slice(0, 6);
+}
+export function normalizeSettings(value = {}) {
+  const hours = parseHours(value.remindHours ?? NOTIFY_DEFAULTS.remindHours);
+  return {
+    site: normalizeSite(value.site) || DEFAULT_SITE,
+    webhookUrl: typeof value.webhookUrl === 'string' ? value.webhookUrl.trim() : '',
+    botToken: typeof value.botToken === 'string' ? value.botToken.trim() : '',
+    publish: value.publish !== false,
+    remind: value.remind !== false,
+    remindHours: hours.length ? hours : [...NOTIFY_DEFAULTS.remindHours],
+    excludedCourses: Array.isArray(value.excludedCourses) ? [...new Set(value.excludedCourses.filter(id => typeof id === 'string' && id))].slice(0, 500) : []
+  };
+}
+
+// WebClass returns "YYYY-MM-DD HH:MM:SS" in Japan time.
+export function parseJST(value) {
+  const m = typeof value === 'string' && value.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m || m[1] === '0000') return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) - JST;
+}
+export function formatJST(ms) {
+  const d = new Date(ms + JST), p = n => String(n).padStart(2, '0');
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}(${'日月火水木金土'[d.getUTCDay()]}) ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+// Floor, never round up: "あと3日" must not be shown for 2.4 days.
+export function remainingText(end, now) {
+  const minutes = Math.floor((end - now) / 60000);
+  if (minutes < 0) return '締切を過ぎました';
+  if (minutes < 60) return `あと${minutes}分`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `あと${hours}時間${minutes % 60 ? `${minutes % 60}分` : ''}`;
+  return `あと${Math.floor(hours / 24)}日${hours % 24 ? `${hours % 24}時間` : ''}`;
+}
+export function academicYear(now) {
+  const d = new Date(now + JST);
+  return d.getUTCMonth() >= 3 ? d.getUTCFullYear() : d.getUTCFullYear() - 1;
+}
+export function courseTitle(name) {
+  return (splitCourseName(String(name || '')).title || String(name || '')).trim() || 'コース';
+}
+
+export function normalizeAssignment(course, item) {
+  const scores = Array.isArray(item?.scores) ? item.scores : [];
+  return {
+    id: String(item.contents_id),
+    courseId: String(course.group_id),
+    course: courseTitle(course.group_name),
+    name: String(item.contents_name || '（名称なし）').trim(),
+    start: parseJST(item.start_date),
+    end: parseJST(item.end_date),
+    // Contents restricted to other students come back without our score row.
+    mine: scores.length > 0,
+    // Provisional: opening a report form and closing it also records answer_datetime (0 points),
+    // so reports are re-checked against マイレポート in collectAssignments.
+    submitted: scores.some(s => s && s.answer_datetime),
+    answered: scores.some(s => s && s.answer_datetime),
+    kind: '',
+    questions: null,        // Number of 問, when known.
+    submittedQuestions: []  // 問 numbers listed in マイレポート.
+  };
+}
+
+async function getJSON(fetchFn, url) {
+  let response;
+  try {
+    response = await fetchFn(url, { credentials: 'include', cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  } catch (error) { throw Error('WebClassに接続できませんでした。'); }
+  if (response.status === 401 || response.status === 403) throw new LoginRequiredError('login');
+  if (!response.ok) throw Error(`WebClassの応答が異常です（${response.status}）。`);
+  const text = await response.text();
+  try { return JSON.parse(text); }
+  catch { throw new LoginRequiredError('login'); } // An expired session answers with the HTML login page.
+}
+
+async function getText(fetchFn, url) {
+  let response;
+  try { response = await fetchFn(url, { credentials: 'include', cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(20000) }); }
+  catch { throw Error('WebClassに接続できませんでした。'); }
+  if (response.status === 401 || response.status === 403) throw new LoginRequiredError('login');
+  if (!response.ok) throw Error(`WebClassの応答が異常です（${response.status}）。`);
+  return response.text();
+}
+// Kinds come from the course page; submitted reports from マイレポート (rows link to …/contents/<id>/).
+export function parseCoursePage(html) {
+  const kinds = new Map();
+  for (const segment of String(html).split('data-contents-id="').slice(1)) {
+    const id = segment.slice(0, 32);
+    if (!/^[0-9a-f]{32}$/i.test(id) || segment[32] !== '"') continue;
+    const kind = segment.match(/cl-contentsList_categoryLabel[^>]*>\s*([^<]+?)\s*</)?.[1];
+    if (kind) kinds.set(id, kind);
+  }
+  return kinds;
+}
+// Rows: 課題名 | Q.No | file | 提出日 | 成績 | 得点, the 課題名 cell linking to …/contents/<id>/.
+export function decodeEntities(text) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  return String(text).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, code) => {
+    if (code[0] === '#') { const n = code[1].toLowerCase() === 'x' ? parseInt(code.slice(2), 16) : Number(code.slice(1)); return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : all; }
+    return named[code.toLowerCase()] ?? all;
+  });
+}
+const cellText = html => decodeEntities(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+export function parseMyReports(html) {
+  const reported = new Map(), files = new Map(), dates = new Map(), links = new Map();
+  for (const [row] of String(html).matchAll(/<tr[\s\S]*?<\/tr>/gi)) {
+    const id = row.match(/\/contents\/([0-9a-f]{32})\//i)?.[1];
+    if (!id) continue;
+    const raw = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map(m => m[1]);
+    const q = Number(cellText(raw[1] || ''));
+    if (!reported.has(id)) { reported.set(id, new Set()); files.set(id, {}); links.set(id, {}); }
+    if (!Number.isInteger(q) || q <= 0) continue;
+    reported.get(id).add(q);
+    // The report cell may also hold a teacher's 添削ファイル; the student's file is the first link.
+    const link = raw[2]?.match(/<a[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+    const name = cellText(link?.[2] ?? raw[2] ?? '');
+    const date = cellText(raw[3] || ''), key = `${id}:${q}`;
+    if (name && (!dates.has(key) || date > dates.get(key))) {
+      files.get(id)[q] = name; dates.set(key, date);
+      if (link) links.get(id)[q] = decodeEntities(link[1]); else delete links.get(id)[q];
+    }
+  }
+  reported.files = files;
+  reported.links = links;
+  return reported;
+}
+// question_results lists every 問 as "1. ( 未 ) 得点…", "2. ( … )".
+export function parseQuestionCount(html) {
+  const text = String(html).replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ');
+  const at = text.indexOf('設問結果');
+  const numbers = [...text.slice(at >= 0 ? at : 0).matchAll(/(?:^|\s)(\d{1,3})\.\s*\(/g)].map(m => Number(m[1]));
+  return numbers.length ? Math.max(...numbers) : null;
+}
+const questionCache = new Map(), sizeCache = new Map();
+async function courseStatus(fetchFn, site, groupId) {
+  const id = encodeURIComponent(groupId);
+  const redirect = await getText(fetchFn, new URL(`course.php/${id}/login`, site).href);
+  const acs = redirect.match(/course\.php\/[^/"']+\/\?acs_=([A-Za-z0-9]+)/)?.[1];
+  if (!acs) throw new LoginRequiredError('login');
+  const [page, reports] = [await getText(fetchFn, new URL(`course.php/${id}/?acs_=${acs}`, site).href),
+    await getText(fetchFn, new URL(`course.php/${id}/my-reports?acs_=${acs}`, site).href)];
+  // Read-only pages: the result history of an existing answer, never the start page.
+  const questions = async contentsId => {
+    if (questionCache.has(contentsId)) return questionCache.get(contentsId);
+    const results = await getText(fetchFn, new URL(`course.php/${id}/contents/${contentsId}/results?acs_=${acs}`, site).href);
+    const link = results.match(/href=["']([^"']*question_results[^"']*)["']/i)?.[1]?.replace(/&amp;/g, '&');
+    if (!link) return null;
+    const count = parseQuestionCount(await getText(fetchFn, new URL(link, site).href));
+    if (count) questionCache.set(contentsId, count);
+    return count;
+  };
+  // Size of a submitted file from its マイレポート download link, without downloading it.
+  const size = async href => {
+    const url = new URL(href, site).href;
+    if (sizeCache.has(url)) return sizeCache.get(url);
+    try {
+      const response = await fetchFn(url, { method: 'HEAD', credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+      const length = response.ok ? Number(response.headers?.get?.('content-length')) : NaN;
+      const value = Number.isFinite(length) && length >= 0 ? length : null;
+      if (value !== null) sizeCache.set(url, value);
+      return value;
+    } catch { return null; }
+  };
+  return { kinds: parseCoursePage(page), reported: parseMyReports(reports), questions, size };
+}
+
+export async function collectAssignments({ fetch: fetchFn, site, now }) {
+  const base = new URL(API_PATH, site).href;
+  const courses = await getJSON(fetchFn, base + 'courses');
+  if (!Array.isArray(courses)) throw new LoginRequiredError('login');
+  const year = academicYear(now), assignments = [], seen = [];
+  for (const course of courses) {
+    if (!course?.group_id || Number(course.year) < year) continue;
+    const items = await getJSON(fetchFn, base + 'contents?group_id=' + encodeURIComponent(course.group_id));
+    seen.push({ id: String(course.group_id), name: String(course.group_name || course.group_id), year: Number(course.year), semester: Number(course.semester) || 0,
+      lastActivity: lastActivity(Array.isArray(items) ? items : [], now) });
+    const list = (Array.isArray(items) ? items : []).filter(item => item?.contents_id).map(item => normalizeAssignment(course, item));
+    // Only courses with an open assignment of ours need the extra pages.
+    if (list.some(a => a.mine && (!a.start || a.start <= now) && (!a.end || a.end > now))) {
+      let status = null;
+      try { status = await courseStatus(fetchFn, site, course.group_id); } catch { status = null; }
+      if (!status) {
+        // The course page or マイレポート could not be read this time. Opening a form also records an answer time,
+        // so an answer time alone is not proof: treat those as unsubmitted rather than silence a real deadline.
+        for (const a of list) if (a.answered) { a.submitted = false; a.statusUnknown = true; }
+        assignments.push(...list);
+        continue;
+      }
+      const { kinds, reported, questions, size } = status;
+      for (const a of list) {
+        a.kind = kinds.get(a.id) || '';
+        if (a.kind !== 'レポート' && !reported.has(a.id)) continue;
+        a.submittedQuestions = [...(reported.get(a.id) || [])].sort((x, y) => x - y);
+        a.files = reported.files?.get(a.id) || {};
+        const open = a.mine && (!a.start || a.start <= now) && (!a.end || a.end > now);
+        // The number of 問 is only visible once an answer record exists (opened at least once).
+        if (open && a.answered) { try { a.questions = await questions(a.id); } catch { a.questions = null; } }
+        a.submitted = reported.has(a.id) && (!a.questions || a.submittedQuestions.length >= a.questions);
+        // Sizes only matter when two 問 carry the same file name.
+        a.fileSizes = {};
+        if (a.submitted && a.questions > 1) {
+          const named = new Map();
+          for (const [q, name] of Object.entries(a.files)) { const key = normalizeName(name); named.set(key, [...(named.get(key) || []), q]); }
+          for (const qs of named.values()) if (qs.length > 1) for (const q of qs) {
+            const href = reported.links?.get(a.id)?.[q];
+            a.fileSizes[q] = href ? await size(href) : null;
+          }
+        }
+      }
+    }
+    assignments.push(...list);
+  }
+  return { assignments, courses: seen };
+}
+
+export function missingQuestions(a) {
+  if (!(a.questions > 1)) return [];
+  const done = new Set(a.submittedQuestions || []);
+  return Array.from({ length: a.questions }, (_, i) => i + 1).filter(n => !done.has(n));
+}
+// Groups of 問 whose submitted files share a name, e.g. [{ name: 'ws.pdf', questions: [1, 3] }].
+const normalizeName = name => String(name).normalize('NFKC').trim().toLowerCase();
+// Same file = same name, same extension and same size (size from マイレポート; unknown sizes fall back to the name).
+export function duplicateFiles(a) {
+  const groups = new Map();
+  for (const [q, name] of Object.entries(a.files || {})) {
+    const base = normalizeName(name);
+    if (!base) continue;
+    const size = a.fileSizes?.[q];
+    const key = base + '|' + (size ?? '?');
+    if (!groups.has(key)) groups.set(key, { name, size: size ?? null, questions: [] });
+    groups.get(key).questions.push(Number(q));
+  }
+  return [...groups.values()].filter(g => g.questions.length > 1).map(g => ({ ...g, questions: g.questions.sort((x, y) => x - y) }));
+}
+
+export function pendingAssignments(assignments, settings, now) {
+  const muted = new Set(settings.excludedCourses || []);
+  return assignments.filter(a => a.mine && !a.submitted && !muted.has(a.courseId) && (!a.start || a.start <= now) && (!a.end || a.end > now))
+    .sort((x, y) => (x.end ?? Infinity) - (y.end ?? Infinity));
+}
+
+// Decide what to send. Pure: returns the messages and the state to store after they were delivered.
+export function planNotifications(assignments, previous = {}, settings, now) {
+  const state = { initialized: !!previous.initialized, published: { ...(previous.published || {}) }, reminded: { ...(previous.reminded || {}) },
+    partialWarned: { ...(previous.partialWarned || {}) }, duplicateWarned: { ...(previous.duplicateWarned || {}) } };
+  const hours = settings.remindHours, events = [], muted = new Set(settings.excludedCourses || []);
+  for (const a of assignments) {
+    if (!a.mine) continue;
+    // Excluded courses are tracked silently, so turning them back on does not replay old assignments.
+    const quiet = muted.has(a.courseId);
+    if (a.start && a.start > now) continue; // Not open yet: notify when it opens.
+    if (a.end && a.end <= now) continue;
+    const isNew = !state.published[a.id];
+    if (isNew) state.published[a.id] = now;
+    const publishEvent = isNew && state.initialized && settings.publish && !a.submitted && !quiet;
+    if (publishEvent) events.push({ kind: 'publish', assignment: a });
+    let remindEvent = false;
+    if (a.end && !a.submitted) {
+      const key = `${a.id}@${a.end}`, sent = state.reminded[key] || [];
+      const due = hours.filter(h => now >= a.end - h * HOUR && !sent.includes(h));
+      if (due.length) {
+        state.reminded[key] = [...sent, ...due];
+        // One message per assignment and check: the publish message already shows the deadline.
+        remindEvent = state.initialized && settings.remind && !publishEvent && !quiet;
+        if (remindEvent) events.push({ kind: 'remind', assignment: a, hours: Math.min(...due) });
+      }
+    }
+    // Some 問 submitted, others not: point at the missing ones once per state.
+    const missing = missingQuestions(a);
+    if (!a.submitted && a.submittedQuestions?.length && missing.length) {
+      const key = `${a.id}:${missing.join(',')}`;
+      if (!state.partialWarned[key]) {
+        state.partialWarned[key] = now;
+        if (state.initialized && !quiet && !publishEvent && !remindEvent) events.push({ kind: 'partial', assignment: a, missing });
+      }
+    }
+    // Every 問 submitted: if two 問 got files with the same name, ask once whether that was intended.
+    const duplicates = a.submitted ? duplicateFiles(a) : [];
+    if (duplicates.length && !state.duplicateWarned[a.id]) {
+      state.duplicateWarned[a.id] = now;
+      if (state.initialized && !quiet) events.push({ kind: 'duplicate', assignment: a, duplicates });
+    }
+  }
+  if (!state.initialized) {
+    events.push({ kind: 'summary', assignments: pendingAssignments(assignments, settings, now) });
+    state.initialized = true;
+  }
+  // Forget assignments that are gone, keeping recent ones in case a request briefly misses them.
+  const live = new Set(assignments.map(a => a.id));
+  for (const [id, time] of Object.entries(state.published)) if (!live.has(id) && now - time > 60 * 24 * HOUR) delete state.published[id];
+  for (const key of Object.keys(state.reminded)) if (!live.has(key.split('@')[0])) delete state.reminded[key];
+  for (const key of Object.keys(state.partialWarned)) if (!live.has(key.split(':')[0])) delete state.partialWarned[key];
+  for (const id of Object.keys(state.duplicateWarned)) if (!live.has(id)) delete state.duplicateWarned[id];
+  return { events, state };
+}
+
+// Latest dated event among a course's contents (added, updated, opened or closed), not in the future.
+export function lastActivity(items, now) {
+  let latest = null;
+  for (const item of items) for (const value of [item?.updated, item?.created_at, item?.start_date, item?.end_date]) {
+    const t = parseJST(value);
+    if (t && t <= now && (latest === null || t > latest)) latest = t;
+  }
+  return latest;
+}
+// WebClass semester codes: 1 前期, 2 後期, 3 前期前半, 4 前期後半, 5 後期前半, 6 後期後半, 0 通年・その他.
+// Generous windows: they only decide which courses are listed, never which assignments are notified.
+const TERMS = { 1: [[4, 1], [8, 10]], 2: [[9, 10], [14, 15]], 3: [[4, 1], [6, 10]], 4: [[6, 1], [8, 10]], 5: [[9, 10], [11, 30]], 6: [[11, 15], [14, 15]] };
+export function inTerm(course, now) {
+  const window = TERMS[course.semester];
+  if (!window || course.year !== academicYear(now)) return false;
+  const at = ([month, day], end) => Date.UTC(course.year + (month > 12 ? 1 : 0), (month - 1) % 12, day, end ? 23 : 0, end ? 59 : 0) - JST;
+  return now >= at(window[0], false) && now <= at(window[1], true);
+}
+export const ACTIVE_DAYS = 14;
+export function courseSummary(courses, assignments, now) {
+  return courses.map(c => {
+    const mine = assignments.filter(a => a.courseId === c.id && a.mine);
+    const pending = mine.filter(a => !a.submitted && (!a.start || a.start <= now) && (!a.end || a.end > now)).length;
+    // An unsubmitted assignment still to come or still open keeps the course listed (submitted ones do not).
+    const upcoming = mine.some(a => !a.submitted && ((a.start && a.start > now) || (a.end && a.end > now)));
+    const recent = c.lastActivity != null && now - c.lastActivity <= ACTIVE_DAYS * 24 * HOUR;
+    return { id: c.id, name: c.name, pending, active: inTerm(c, now) || recent || upcoming };
+  });
+}
+
+export function courseURL(site, courseId) { return new URL(`course.php/${encodeURIComponent(courseId)}/login`, site).href; }
+// Same link WebClass puts on the assignment name in the course page.
+export function assignmentURL(site, id) { return new URL(`do_contents.php?reset_status=1&set_contents_id=${encodeURIComponent(id)}`, site).href; }
+export function formatDeadline(ms) {
+  const d = new Date(ms + JST), p = n => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}/${p(d.getUTCMonth() + 1)}/${p(d.getUTCDate())}(${'日月火水木金土'[d.getUTCDay()]}) ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+export function progressText(a) {
+  const done = a.submittedQuestions || [];
+  if (a.questions > 1 || (a.questions && done.length)) {
+    const missing = Array.from({ length: a.questions }, (_, i) => i + 1).filter(n => !done.includes(n));
+    return `${done.length}/${a.questions}問提出${missing.length ? `（未提出：${missing.map(n => '問' + n).join('・')}）` : ''}`;
+  }
+  return done.length ? `問${done.join('・')}を提出済み` : '';
+}
+// Layout follows the earlier Webclass通知bot: 📝 title, then 授業 | 緊急度 | 締め切り, then a link.
+export function urgency(end, now) {
+  if (!end) return { mark: '⚪', color: 0x95a5a6, text: '締切なし' };
+  const left = end - now;
+  if (left < 24 * HOUR) return { mark: '🔴', color: 0xe74c3c, text: remainingText(end, now) };
+  if (left < 72 * HOUR) return { mark: '🟡', color: 0xfee75c, text: remainingText(end, now) };
+  return { mark: '🟢', color: 0x57f287, text: remainingText(end, now) };
+}
+function assignmentEmbed(a, { site, now, kind }) {
+  const u = urgency(a.end, now), url = assignmentURL(site, a.id);
+  const fields = [
+    { name: '授業', value: a.course.slice(0, 1000), inline: true },
+    { name: '緊急度', value: `${u.mark} ${u.text}`, inline: true },
+    { name: '締め切り', value: a.end ? formatDeadline(a.end) : '締切なし', inline: true }
+  ];
+  if (kind === 'publish' && a.start) fields.push({ name: '受付開始', value: formatDeadline(a.start), inline: false });
+  const progress = progressText(a);
+  if (progress) fields.push({ name: '提出状況', value: progress, inline: false });
+  return {
+    title: `${kind === 'publish' ? '🆕' : '📝'} ${a.name}`.slice(0, 256), url, color: u.color, fields,
+    footer: { text: ['WebClass課題通知', a.kind, kind === 'publish' ? '新しく公開された課題' : '提出すると通知は止まります'].filter(Boolean).join(' | ') }
+  };
+}
+function partialEmbed(a, missing, { site, now }) {
+  const u = urgency(a.end, now), url = assignmentURL(site, a.id), names = missing.map(n => '問' + n).join('・');
+  return {
+    title: `⚠️ ${a.name}`.slice(0, 256), url, color: 0xf5a524,
+    description: `**${names}がまだ提出されていません。**`,
+    fields: [
+      { name: '授業', value: a.course.slice(0, 1000), inline: true },
+      { name: '緊急度', value: `${u.mark} ${u.text}`, inline: true },
+      { name: '締め切り', value: a.end ? formatDeadline(a.end) : '締切なし', inline: true },
+      { name: '提出状況', value: progressText(a), inline: false }
+    ],
+    footer: { text: ['WebClass課題通知', a.kind, '提出漏れ'].filter(Boolean).join(' | ') }
+  };
+}
+function formatSize(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)}KB` : `${bytes}B`;
+}
+function duplicateEmbed(a, duplicates, { site }) {
+  const url = assignmentURL(site, a.id);
+  const lines = duplicates.map(d => `${d.questions.map(n => '問' + n).join('と')}に「${d.name}」${d.size != null ? `（${formatSize(d.size)}）` : ''}`).join('\n');
+  const list = Object.entries(a.files || {}).sort(([x], [y]) => x - y)
+    .map(([q, name]) => `問${q}：${name}${a.fileSizes?.[q] != null ? `（${formatSize(a.fileSizes[q])}）` : ''}`).join('\n');
+  return {
+    title: `🔁 ${a.name}`.slice(0, 256), url, color: 0x9b59b6,
+    description: `全問の提出を確認しました。ただし、名前と容量が同じファイルが複数の問に提出されています。\n${lines}\n\n別の問に同じものを提出していないか確認してください。`.slice(0, 4000),
+    fields: [
+      { name: '授業', value: a.course.slice(0, 1000), inline: true },
+      { name: '提出ファイル', value: list.slice(0, 1000) || '—', inline: false }
+    ],
+    footer: { text: ['WebClass課題通知', a.kind, '提出内容の確認'].filter(Boolean).join(' | ') }
+  };
+}
+export function buildEmbeds(events, { site, now }) {
+  const embeds = [];
+  for (const e of events) {
+    if (e.kind === 'summary') {
+      const lines = e.assignments.slice(0, 20).map(a => {
+        const u = urgency(a.end, now);
+        const progress = a.questions > 1 ? `・${(a.submittedQuestions || []).length}/${a.questions}問提出` : '';
+        return `${u.mark} **[${a.name.replace(/[\[\]]/g, '')}](${assignmentURL(site, a.id)})**（${a.course}）\n　${a.end ? `${formatDeadline(a.end)}・${u.text}` : '締切なし'}${progress}`;
+      });
+      if (e.assignments.length > 20) lines.push(`ほか${e.assignments.length - 20}件`);
+      embeds.push({ title: `📋 ${e.title || '課題の通知を開始しました'}`, color: 0x5865f2,
+        description: (lines.length ? `未提出の課題（${e.assignments.length}件）\n\n` + lines.join('\n') : '未提出の課題はありません。').slice(0, 4000),
+        footer: { text: 'WebClass課題通知' } });
+      continue;
+    }
+    if (e.kind === 'partial') { embeds.push(partialEmbed(e.assignment, e.missing, { site, now })); continue; }
+    if (e.kind === 'duplicate') { embeds.push(duplicateEmbed(e.assignment, e.duplicates, { site })); continue; }
+    embeds.push(assignmentEmbed(e.assignment, { site, now, kind: e.kind }));
+  }
+  return embeds;
+}
+
+export async function postWebhook(fetchFn, url, body, wait = ms => new Promise(r => setTimeout(r, ms))) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const response = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', referrerPolicy: 'no-referrer',
+      body: JSON.stringify({ username: 'WebClass課題通知', allowed_mentions: { parse: [] }, ...body }), signal: AbortSignal.timeout(15000) });
+    if (response.status === 429) {
+      let retry = 2; try { retry = Number((await response.json()).retry_after) || 2; } catch {}
+      await wait(Math.min(retry, 30) * 1000); continue;
+    }
+    if (response.status === 401 || response.status === 404) throw Error('Webhook URLが無効です。Discordで作り直したURLを設定してください。');
+    if (!response.ok) throw Error(`Discordへの送信に失敗しました（${response.status}）。`);
+    return;
+  }
+  throw Error('Discordの送信制限にかかりました。しばらくしてから再試行します。');
+}
+
+export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) => fetch(...args), getSite, hasAccess = async () => true, now = Date.now, wait }) {
+  let latest, checking, queue = Promise.resolve();
+  const serial = fn => { const job = queue.then(fn); queue = job.catch(() => {}); return job; };
+  const load = async () => {
+    const values = await storage.get([NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY]);
+    return { settings: normalizeSettings(values[NOTIFY_SETTINGS_KEY]), state: values[NOTIFY_STATE_KEY] || {} };
+  };
+  const send = async (url, embeds, content) => {
+    if (content) await postWebhook(fetchFn, url, { content }, wait);
+    for (let i = 0; i < embeds.length; i += 10) await postWebhook(fetchFn, url, { embeds: embeds.slice(i, i + 10) }, wait);
+  };
+  async function check() {
+    const { settings, state } = await load(), time = now();
+    const status = (patch, next = state) => storage.set({ [NOTIFY_STATE_KEY]: { ...next, lastCheck: time, ...patch } }).then(() => ({ ...patch, lastCheck: time }));
+    if (!validWebhook(settings.webhookUrl)) return status({ ok: false, error: 'Webhook URLが未設定です。' });
+    if (!settings.publish && !settings.remind) return status({ ok: true, skipped: true, error: '' });
+    const site = await getSite();
+    if (!await hasAccess(site)) {
+      const error = 'WebClassへのアクセスが許可されていません。WebClassを開いてサイトへのアクセスを許可してください。';
+      if (!state.accessNotified) { try { await send(settings.webhookUrl, [], '⚠️ 拡張機能にWebClassへのアクセスが許可されていないため、課題を確認できません。ChromeでWebClassを開き、拡張機能のアクセスを許可してください。'); } catch {} }
+      return status({ ok: false, error }, { ...state, accessNotified: true });
+    }
+    let assignments, courses;
+    latest = undefined;
+    try { ({ assignments, courses } = await collectAssignments({ fetch: fetchFn, site, now: time })); latest = { assignments, site, time }; }
+    catch (error) {
+      if (!(error instanceof LoginRequiredError)) return status({ ok: false, error: error.message });
+      if (!state.loginNotified) {
+        try { await send(settings.webhookUrl, [], '⚠️ WebClassのログインが切れているため課題を確認できません。ChromeでWebClassを一度開いてログインしてください。'); }
+        catch (sendError) { return status({ ok: false, error: sendError.message }); }
+      }
+      return status({ ok: false, error: 'WebClassのログインが切れています。WebClassを開いてログインしてください。' }, { ...state, loginNotified: true });
+    }
+    const { events, state: next } = planNotifications(assignments, state, settings, time);
+    try { await send(settings.webhookUrl, buildEmbeds(events, { site, now: time })); }
+    catch (error) { return status({ ok: false, error: error.message }, { ...state, loginNotified: false }); }
+    const pending = pendingAssignments(assignments, settings, time).length;
+    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time) }, { ...next, loginNotified: false, accessNotified: false });
+  }
+  async function sendList() {
+    const result = await check(); // One collection serves both the regular check and the list.
+    if (!result.ok || !latest) return result.ok ? { ok: false, error: '通知がすべてオフです。' } : result;
+    const { settings } = await load(), { assignments, site, time } = latest;
+    const pending = pendingAssignments(assignments, settings, time);
+    try { await send(settings.webhookUrl, buildEmbeds([{ kind: 'summary', title: '未提出の課題', assignments: pending }], { site, now: time })); }
+    catch (error) { return { ok: false, error: error.message }; }
+    return { ok: true, pending: pending.length };
+  }
+  return {
+    // Checks share one run; a list request waits for it and then sends its own list.
+    check() { checking ||= serial(check).finally(() => { checking = undefined; }); return checking; },
+    list() { return serial(sendList); },
+    async sendTest() {
+      const { settings } = await load();
+      if (!validWebhook(settings.webhookUrl)) return { ok: false, error: 'Webhook URLが未設定です。' };
+      try { await send(settings.webhookUrl, [{ title: '✅ テスト送信', description: '課題の通知はこのチャンネルに届きます。', color: 0x57f287, footer: { text: 'WebClass課題通知' } }]); return { ok: true }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    }
+  };
+}

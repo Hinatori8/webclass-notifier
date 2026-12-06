@@ -1,0 +1,177 @@
+// Optional: change notification settings from Discord with a bot of your own.
+// The extension reads new messages in the notification channel with the bot token (REST, no gateway),
+// so a reply such as "外す 3 5" takes effect within about 30 seconds (instantly while the gateway is connected).
+import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, validWebhook, validBotToken, postWebhook } from './assignment-notify.js';
+import { splitCourseName } from './course-name.js';
+
+export const COMMAND_ALARM = 'webclass-discord-commands';
+export const COMMAND_INTERVAL_MINUTES = 0.5;
+export const COMMAND_STATE_KEY = 'discordCommandState';
+const API = 'https://discord.com/api/v10';
+
+// Commands: !help, !list, !off 3 5, !on 3, !off all, !on all, !todo.
+// NFKC turns full-width "！", digits and spaces into ASCII, so either input mode works; "!" is optional.
+// The earlier Japanese words (通知設定, 外す, 戻す, 課題, 使い方) still work as aliases.
+export function parseCommand(text) {
+  const t = String(text || '').normalize('NFKC').trim().replace(/^!\s*/, '');
+  if (/^(?:list|ls|通知設定|設定|コース|コース一覧)$/i.test(t)) return { type: 'courses' };
+  if (/^(?:todo|課題|課題一覧|未提出|一覧)$/i.test(t)) return { type: 'pending' };
+  if (/^(?:help|h|\?|ヘルプ|使い方)$/i.test(t)) return { type: 'help' };
+  const m = t.match(/^(off|on|外す|はずす|除外|オフ|戻す|もどす|オン)(?:[\s,]+|$)(.*)$/i);
+  if (!m) return null;
+  const rest = m[2].trim(), all = /^(?:all|全部|すべて|全て)$/i.test(rest);
+  // Only numbers and separators after the command, so ordinary sentences are never taken as commands.
+  if (!all && !/^\d+(?:[\s,、]+\d+)*$/.test(rest)) return null;
+  const numbers = all ? [] : [...rest.matchAll(/\d+/g)].map(x => Number(x[0]));
+  return { type: /^(?:off|外す|はずす|除外|オフ)$/i.test(m[1]) ? 'exclude' : 'include', numbers, all };
+}
+
+const newer = (a, b) => a.length !== b.length ? a.length > b.length : a > b; // Discord ids are increasing snowflakes.
+const titleOf = name => splitCourseName(String(name || '')).title || String(name || '');
+
+// Only courses that are running (current term, recent activity or an open/upcoming assignment) are listed.
+export const activeCourses = courses => courses.filter(c => c.active !== false);
+export function courseListEmbed(allCourses, excludedIds, note = '') {
+  const excluded = new Set(excludedIds), courses = activeCourses(allCourses), hidden = allCourses.length - courses.length;
+  const lines = courses.map((c, i) => `\`${String(i + 1).padStart(2)}\` ${excluded.has(c.id) ? '🔕' : '✅'} ${titleOf(c.name)}${c.pending ? `（未提出${c.pending}件）` : ''}`);
+  const body = lines.length ? lines.join('\n') : 'コースがまだ読み込まれていません。少し待ってから `!list` と送ってください。';
+  return {
+    title: '📋 通知するコース（✅ 通知する / 🔕 通知しない）', color: 0x5865f2,
+    description: ((note ? note + '\n\n' : '') + body + (hidden ? `\n\n終了・休止中のコース${hidden}件は表示していません（新しい課題が出ると自動で表示されます）。` : '') + '\n\n`!off 3 5` で通知しない、`!on 3` で通知する（`!off all` / `!on all` でまとめて）。').slice(0, 4000),
+    footer: { text: 'WebClass課題通知' }
+  };
+}
+export const HELP_EMBED = Object.freeze({
+  title: '❓ 使い方', color: 0x5865f2, footer: { text: 'WebClass課題通知' },
+  description: [
+    '`!list` … 通知するコースの一覧（番号付き）',
+    '`!off 3 5` … 3番と5番のコースを通知しない',
+    '`!on 3` … 3番のコースを通知する',
+    '`!off all` / `!on all` … まとめて切り替え',
+    '`!todo` … 未提出の課題の一覧',
+    '`!help` … この使い方',
+    '番号は最後に `!list` で表示した番号です。全角・半角、スペース・カンマ区切りのどれでも大丈夫です。'
+  ].join('\n')
+});
+
+export function applyCourseCommand(command, order, excludedIds) {
+  const excluded = new Set(excludedIds), changed = [], invalid = [];
+  const targets = command.all ? order.map((id, i) => i + 1) : command.numbers;
+  for (const n of targets) {
+    const id = order[n - 1];
+    if (!id) { invalid.push(n); continue; }
+    if (command.type === 'exclude' ? !excluded.has(id) : excluded.has(id)) changed.push(id);
+    if (command.type === 'exclude') excluded.add(id); else excluded.delete(id);
+  }
+  return { excludedCourses: [...excluded], changed, invalid };
+}
+
+export const DISCORD_API_ORIGINS = ['https://discord.com/api/*'];
+const ACCESS_ERROR = 'Discordのチャンネルを読む許可がありません。拡張機能の設定画面で「Discordへのアクセスを許可」を押してください。';
+
+export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => fetch(...args), notifier, wait, hasAccess = async () => true }) {
+  let queue = Promise.resolve();
+  const serial = fn => { const job = queue.then(fn); queue = job.catch(() => {}); return job; };
+  const discord = async (path, token) => {
+    let response;
+    try { response = await fetchFn(API + path, { headers: { Authorization: 'Bot ' + token }, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) }); }
+    catch { throw Error('DiscordのAPIに接続できませんでした。拡張機能にdiscord.comへのアクセスが許可されているか確認してください。'); }
+    if (response.status === 401) throw Error('Botトークンが無効です。Developer Portalで再発行してください。');
+    if (response.status === 403) throw Error('botが通知先チャンネルを読めません。チャンネルの権限を確認してください。');
+    if (!response.ok) throw Error(`Discordの応答が異常です（${response.status}）。`);
+    return response.json();
+  };
+  async function channelFor(settings, state) {
+    if (state.channelId && state.webhookUrl === settings.webhookUrl) return state.channelId;
+    let response;
+    try { response = await fetchFn(settings.webhookUrl, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) }); }
+    catch { throw Error('Webhookの送信先チャンネルを確認できませんでした。'); }
+    if (!response.ok) throw Error('Webhookの送信先チャンネルを確認できませんでした。');
+    return (await response.json()).channel_id;
+  }
+  async function courses() {
+    let { [NOTIFY_STATE_KEY]: state = {} } = await storage.get(NOTIFY_STATE_KEY);
+    if (!state.courses?.length) { await notifier.check(); ({ [NOTIFY_STATE_KEY]: state = {} } = await storage.get(NOTIFY_STATE_KEY)); }
+    return state.courses || [];
+  }
+  const load = async () => {
+    const values = await storage.get([NOTIFY_SETTINGS_KEY, COMMAND_STATE_KEY]);
+    return { settings: normalizeSettings(values[NOTIFY_SETTINGS_KEY]), state: values[COMMAND_STATE_KEY] || {} };
+  };
+  const ready = settings => validBotToken(settings.botToken) && validWebhook(settings.webhookUrl);
+  // Run commands from human messages newer than lastId; returns the new state fields.
+  async function handle(list, state) {
+    let lastId = state.lastId || '0', order = state.listOrder || [], handled = 0;
+    for (const m of [...list].sort((a, b) => newer(a.id, b.id) ? 1 : -1)) {
+      if (!newer(m.id, lastId)) continue;
+      lastId = m.id;
+      if (m.author?.bot || m.webhook_id) continue;
+      const command = parseCommand(m.content);
+      if (!command) continue;
+      handled++;
+      const current = normalizeSettings((await storage.get(NOTIFY_SETTINGS_KEY))[NOTIFY_SETTINGS_KEY]);
+      if (command.type === 'help') { await postWebhook(fetchFn, current.webhookUrl, { embeds: [HELP_EMBED] }, wait); continue; }
+      if (command.type === 'pending') {
+        const result = await notifier.list();
+        if (!result.ok) await postWebhook(fetchFn, current.webhookUrl, { content: '⚠️ ' + (result.error || '課題を確認できませんでした。') }, wait);
+        continue;
+      }
+      const all = await courses();
+      let note = '';
+      if (command.type !== 'courses') {
+        const known = order.length ? order : activeCourses(all).map(c => c.id);
+        const result = applyCourseCommand(command, known, current.excludedCourses);
+        await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings({ ...current, excludedCourses: result.excludedCourses }) });
+        current.excludedCourses = result.excludedCourses;
+        const names = result.changed.map(id => titleOf(all.find(c => c.id === id)?.name || id));
+        note = names.length ? `${command.type === 'exclude' ? '🔕 通知しないにしました' : '✅ 通知するにしました'}：${names.join('、')}` : '変更はありませんでした。';
+        if (result.invalid.length) note += `\n⚠️ 一覧にない番号：${result.invalid.join('、')}`;
+      }
+      order = activeCourses(all).map(c => c.id);
+      await postWebhook(fetchFn, current.webhookUrl, { embeds: [courseListEmbed(all, current.excludedCourses, note)] }, wait);
+    }
+    return { lastId, listOrder: order, handled };
+  }
+  // A failure is posted to the channel once, so it is visible without opening the extension.
+  async function fail(settings, state, message) {
+    const patch = { error: message, lastPoll: Date.now() };
+    if (state.reportedError !== message) {
+      try { await postWebhook(fetchFn, settings.webhookUrl, { content: `⚠️ Discordからの操作を受け付けられません：${message}` }, wait); patch.reportedError = message; } catch {}
+    }
+    await storage.set({ [COMMAND_STATE_KEY]: { ...state, ...patch } });
+    return { ok: false, error: message };
+  }
+  async function poll() {
+    const { settings, state } = await load();
+    if (!ready(settings)) return { ok: false, skipped: true };
+    if (!await hasAccess()) return fail(settings, state, ACCESS_ERROR);
+    try {
+      const channelId = await channelFor(settings, state);
+      const fresh = state.channelId !== channelId || !state.lastId;
+      const messages = await discord(`/channels/${channelId}/messages?limit=50${fresh ? '' : `&after=${state.lastId}`}`, settings.botToken);
+      const list = Array.isArray(messages) ? messages : [];
+      const base = { ...state, channelId, webhookUrl: settings.webhookUrl, error: '', reportedError: '', lastPoll: Date.now() };
+      if (fresh) { // Start from now: never act on old messages.
+        let lastId = '0'; for (const m of list) if (newer(m.id, lastId)) lastId = m.id;
+        await storage.set({ [COMMAND_STATE_KEY]: { ...base, lastId } });
+        return { ok: true, handled: 0 };
+      }
+      const result = await handle(list, state);
+      await storage.set({ [COMMAND_STATE_KEY]: { ...base, lastId: result.lastId, listOrder: result.listOrder } });
+      return { ok: true, handled: result.handled };
+    } catch (error) { return fail(settings, state, error.message); }
+  }
+  // A MESSAGE_CREATE from the gateway: answer at once, without reading the channel through the API.
+  async function receive(message) {
+    const { settings, state } = await load();
+    if (!ready(settings) || !message?.id) return { ok: false, skipped: true };
+    try {
+      const channelId = await channelFor(settings, state);
+      if (message.channel_id !== channelId) return { ok: true, handled: 0 };
+      const result = await handle([message], { ...state, lastId: state.lastId || '0' });
+      await storage.set({ [COMMAND_STATE_KEY]: { ...state, channelId, webhookUrl: settings.webhookUrl, lastId: result.lastId, listOrder: result.listOrder, lastReceive: Date.now() } });
+      return { ok: true, handled: result.handled };
+    } catch (error) { return fail(settings, state, error.message); }
+  }
+  return { poll: () => serial(poll), receive: message => serial(() => receive(message)) };
+}
