@@ -44,7 +44,7 @@
     </section>
     <details>
       <summary>Discordからの操作（上級者向け・任意）</summary>
-      <p class="help">自分でDiscordのbotを作り、そのトークンを入れると、通知先のチャンネルで <code>!list</code>・<code>!off 3</code>・<code>!on 3</code>・<code>!todo</code>・<code>!days 30</code>（一覧に出す日数）・<code>!ignore 言葉</code>（課題として扱わない名前）・<code>!help</code> が使えます。botには「Message Content Intent」と、チャンネルの「メッセージを見る」「メッセージ履歴を読む」の権限が必要です。トークンはパスワードと同じ扱いで、他人に見せないでください。</p>
+      <p class="help">自分でDiscordのbotを作り、そのトークンを入れると、通知先のチャンネルで <code>!list</code>・<code>!off 3</code>・<code>!on 3</code>・<code>!todo</code>・<code>!days 30</code>（一覧に出す日数）・<code>!ignore 言葉</code>（課題として扱わない名前）・<code>!help</code> が使えます。botは通知先のチャンネルがあるサーバーに招待し、Developer PortalのBotタブで「Message Content Intent」をオンにしてください。チャンネルではbotに「チャンネルを見る」「メッセージ履歴を読む」の権限が必要です（非公開チャンネルなら、チャンネルの権限にbotを追加します）。トークンはパスワードと同じ扱いで、他人に見せないでください。</p>
       <label class="row"><span><b>Botトークン</b><small>Developer Portal の Bot タブで発行したもの</small></span>
         <input id="notify-bot-token" type="password" autocomplete="off" spellcheck="false"></label>
       <p id="notify-discord" class="help"></p>

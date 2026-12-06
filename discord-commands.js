@@ -110,7 +110,7 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
     try { response = await fetchFn(API + path, { headers: { Authorization: 'Bot ' + token }, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) }); }
     catch { throw Error('DiscordのAPIに接続できませんでした。拡張機能にdiscord.comへのアクセスが許可されているか確認してください。'); }
     if (response.status === 401) throw Error('Botトークンが無効です。Developer Portalで再発行してください。');
-    if (response.status === 403) throw Error('botが通知先チャンネルを読めません。チャンネルの権限を確認してください。');
+    if (response.status === 403) throw Error('botが通知先チャンネルを読めません。botを通知先のサーバーに招待したか、チャンネルでbotに「チャンネルを見る」「メッセージ履歴を読む」が許可されているか確認してください。');
     if (!response.ok) throw Error(`Discordの応答が異常です（${response.status}）。`);
     return response.json();
   };

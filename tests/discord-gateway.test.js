@@ -102,3 +102,19 @@ test('simultaneous ensure() calls open one connection', async () => {
   await Promise.all([h.gateway.ensure(), h.gateway.ensure(), h.gateway.ensure()]);
   assert.equal(h.sockets.length, 1);
 });
+
+test('a missing Message Content Intent is explained and retried after 10 minutes, with the same token', async () => {
+  let clock = 0;
+  const sockets = [], statuses = [];
+  class FakeSocket { constructor() { this.readyState = 1; sockets.push(this); } send() {} close() { this.readyState = 3; } }
+  const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
+  const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage() {}, onStatus: s => statuses.push(s), WebSocketImpl: FakeSocket, timers, now: () => clock });
+  await gateway.ensure();
+  sockets[0].readyState = 3; sockets[0].onclose({ code: 4014 });
+  assert.match(statuses.at(-1).error, /Message Content Intent/);
+  clock += 5 * 60000;
+  assert.equal(await gateway.ensure(), false, 'not hammering Discord');
+  clock += 6 * 60000;
+  assert.equal(await gateway.ensure(), true, 'tries again once the user had time to fix it');
+  assert.equal(sockets.length, 2);
+});

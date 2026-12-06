@@ -5,7 +5,14 @@
 export const GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
 export const INTENTS = (1 << 9) | (1 << 15); // GUILD_MESSAGES | MESSAGE_CONTENT
 const KEEPALIVE_MS = 20000;
-const FATAL = new Set([4004, 4010, 4011, 4012, 4013, 4014]); // bad token, shards, intents: do not retry
+const FATAL = new Set([4004, 4010, 4011, 4012, 4013, 4014]); // bad token, shards, intents: retrying at once does not help
+// The fix is made in the Developer Portal (a new token, the Message Content Intent), so try again after a while.
+export const FATAL_RETRY_MS = 10 * 60000;
+export function gatewayError(code) {
+  if (code === 4004) return 'Botトークンが無効です。Developer PortalのBotタブで「Reset Token」を押し、新しいトークンを入れ直してください。';
+  if (code === 4014) return 'botの「Message Content Intent」がオフです。Developer PortalのBotタブでオンにして「Save Changes」を押してください（10分以内に自動で接続し直します）。';
+  return `Discordに接続できません（${code}）。10分後にもう一度試します。`;
+}
 
 // Chrome throws "Illegal invocation" when timer functions are called as methods of another object,
 // so the defaults call the globals directly.
@@ -14,8 +21,8 @@ const GLOBAL_TIMERS = Object.freeze({
   setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms), clearTimeout: id => globalThis.clearTimeout(id)
 });
 export function createDiscordGateway({ getToken, onMessage, onStatus = () => {}, WebSocketImpl = globalThis.WebSocket,
-  timers = GLOBAL_TIMERS, presenceName = 'WebClassの課題' }) {
-  let ws, beat, retry, seq = null, token = '', fatal = '', backoff = 5000, acked = true;
+  timers = GLOBAL_TIMERS, presenceName = 'WebClassの課題', now = Date.now }) {
+  let ws, beat, retry, seq = null, token = '', fatal = '', fatalAt = 0, backoff = 5000, acked = true;
   const send = payload => { try { ws?.readyState === 1 && ws.send(JSON.stringify(payload)); } catch {} };
   const stopBeat = () => { if (beat) timers.clearInterval(beat); beat = undefined; };
   function close(code = 1000) { stopBeat(); const old = ws; ws = undefined; try { old?.close(code); } catch {} }
@@ -49,7 +56,7 @@ export function createDiscordGateway({ getToken, onMessage, onStatus = () => {},
     socket.onclose = event => {
       if (ws !== socket) return;
       stopBeat(); ws = undefined;
-      if (FATAL.has(event.code)) { fatal = event.code === 4004 ? 'Botトークンが無効です。' : `Discordに接続できません（${event.code}）。`; onStatus({ online: false, error: fatal }); return; }
+      if (FATAL.has(event.code)) { fatal = gatewayError(event.code); fatalAt = now(); onStatus({ online: false, error: fatal }); return; }
       onStatus({ online: false, error: '' }); schedule();
     };
     socket.onerror = () => { onStatus({ online: false, error: 'Discordへの接続でエラーが起きました。再接続します。' }); };
@@ -61,7 +68,8 @@ export function createDiscordGateway({ getToken, onMessage, onStatus = () => {},
     const next = await getToken();
     if (!next) { if (ws) close(); token = ''; fatal = ''; return false; }
     if (next !== token) { token = next; fatal = ''; backoff = 5000; if (ws) close(); }
-    if (fatal) return false;
+    if (fatal && now() - fatalAt < FATAL_RETRY_MS) return false;
+    fatal = '';
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return true;
     if (retry) { timers.clearTimeout(retry); retry = undefined; }
     connect();

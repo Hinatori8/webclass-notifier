@@ -83,7 +83,7 @@ Chrome を再起動すると WebClass のログインが切れることがあり
 
 1. [Discord Developer Portal](https://discord.com/developers/applications) でアプリを作り、「Bot」タブでトークンを発行します。
 2. 同じタブで「Message Content Intent」をオンにします。
-3. 「OAuth2 → URL Generator」で scope に `bot` を選び、権限に「チャンネルを見る」「メッセージ履歴を読む」を付けて、通知先のサーバーに招待します。
+3. 「OAuth2 → URL Generator」で scope に `bot` を選び、権限に「チャンネルを見る」「メッセージ履歴を読む」を付けて、通知先のサーバーに招待します。通知先が非公開チャンネルなら、そのチャンネルの「権限」に bot を追加します。
 4. 拡張機能の設定画面の「Discord からの操作」にトークンを入れて保存します。
 
 トークンはパスワードと同じです。他人に見せたり、リポジトリに入れたりしないでください。
