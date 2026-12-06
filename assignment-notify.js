@@ -7,7 +7,8 @@ export const NOTIFY_STATE_KEY = 'assignmentNotifyState';
 export const NOTIFY_ALARM = 'webclass-assignment-check';
 export const NOTIFY_INTERVAL_MINUTES = 30;
 export const DEFAULT_SITE = 'https://webclass.tcu.ac.jp/webclass/';
-export const NOTIFY_DEFAULTS = Object.freeze({ site: DEFAULT_SITE, webhookUrl: '', botToken: '', publish: true, remind: true, remindHours: [72, 24, 3], excludedCourses: [] });
+export const NOTIFY_DEFAULTS = Object.freeze({ site: DEFAULT_SITE, webhookUrl: '', botToken: '', publish: true, remind: true, remindHours: [72, 24, 3], listDays: 14, excludedCourses: [] });
+export const MAX_LIST_DAYS = 365;
 const HOUR = 3600e3, JST = 9 * HOUR;
 const API_PATH = 'ip_mods.php/plugin/score_summary_table/';
 
@@ -36,6 +37,14 @@ export function parseHours(value) {
     .map(Number).filter(n => Number.isFinite(n) && n > 0 && n <= 24 * 30);
   return [...new Set(list.map(n => Math.round(n * 100) / 100))].sort((a, b) => b - a).slice(0, 6);
 }
+// Days ahead a deadline may be to appear in the summary list. 0 = every pending assignment.
+export function parseListDays(value) {
+  const t = String(value ?? '').normalize('NFKC').trim().replace(/\s*(?:日|d|days?)$/i, '');
+  if (/^(?:all|off|なし|無制限|全部|すべて|全て)$/i.test(t)) return 0;
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n <= MAX_LIST_DAYS ? n : null;
+}
 export function normalizeSettings(value = {}) {
   const hours = parseHours(value.remindHours ?? NOTIFY_DEFAULTS.remindHours);
   return {
@@ -46,6 +55,7 @@ export function normalizeSettings(value = {}) {
     remind: value.remind !== false,
     autoLogin: value.autoLogin !== false,
     remindHours: hours.length ? hours : [...NOTIFY_DEFAULTS.remindHours],
+    listDays: parseListDays(value.listDays) ?? NOTIFY_DEFAULTS.listDays,
     excludedCourses: Array.isArray(value.excludedCourses) ? [...new Set(value.excludedCourses.filter(id => typeof id === 'string' && id))].slice(0, 500) : []
   };
 }
@@ -277,6 +287,16 @@ export function pendingAssignments(assignments, settings, now) {
     .sort((x, y) => (x.end ?? Infinity) - (y.end ?? Infinity));
 }
 
+// The summary list leaves out assignments whose deadline is more than listDays away (they are still notified as usual).
+// Assignments without a deadline stay listed: no reminder will ever bring them up.
+export function listedAssignments(pending, settings, now) {
+  const days = settings.listDays ?? NOTIFY_DEFAULTS.listDays;
+  if (!days) return { assignments: pending, hidden: 0, days };
+  const limit = now + days * 24 * HOUR;
+  const assignments = pending.filter(a => !a.end || a.end <= limit);
+  return { assignments, hidden: pending.length - assignments.length, days };
+}
+
 // Decide what to send. Pure: returns the messages and the state to store after they were delivered.
 export function planNotifications(assignments, previous = {}, settings, now) {
   const state = { initialized: !!previous.initialized, published: { ...(previous.published || {}) }, reminded: { ...(previous.reminded || {}) },
@@ -320,7 +340,7 @@ export function planNotifications(assignments, previous = {}, settings, now) {
     }
   }
   if (!state.initialized) {
-    events.push({ kind: 'summary', assignments: pendingAssignments(assignments, settings, now) });
+    events.push({ kind: 'summary', ...listedAssignments(pendingAssignments(assignments, settings, now), settings, now) });
     state.initialized = true;
   }
   // Forget assignments that are gone, keeping recent ones in case a request briefly misses them.
@@ -432,6 +452,7 @@ function duplicateEmbed(a, duplicates, { site }) {
     footer: { text: ['WebClass課題通知', a.kind, '提出内容の確認'].filter(Boolean).join(' | ') }
   };
 }
+const LIST_DAYS_HINT = '設定画面の「一覧に出す課題」か、botに `!days 30` のように送ると変更できます';
 export function buildEmbeds(events, { site, now }) {
   const embeds = [];
   for (const e of events) {
@@ -442,8 +463,10 @@ export function buildEmbeds(events, { site, now }) {
         return `${u.mark} **[${a.name.replace(/[\[\]]/g, '')}](${assignmentURL(site, a.id)})**（${a.course}）\n　${a.end ? `${formatDeadline(a.end)}・${u.text}` : '締切なし'}${progress}`;
       });
       if (e.assignments.length > 20) lines.push(`ほか${e.assignments.length - 20}件`);
+      const hidden = e.hidden ? `\n\n📅 締め切りが${e.days}日より先の課題${e.hidden}件は省略しています（${LIST_DAYS_HINT}）。` : '';
       embeds.push({ title: `📋 ${e.title || '課題の通知を開始しました'}`, color: 0x5865f2,
-        description: (lines.length ? `未提出の課題（${e.assignments.length}件）\n\n` + lines.join('\n') : '未提出の課題はありません。').slice(0, 4000),
+        description: ((lines.length ? `未提出の課題（${e.assignments.length}件）\n\n` + lines.join('\n')
+          : e.hidden ? `締め切りが${e.days}日以内の未提出の課題はありません。` : '未提出の課題はありません。').slice(0, 3800) + hidden).slice(0, 4000),
         footer: { text: 'WebClass課題通知' } });
       continue;
     }
@@ -530,10 +553,10 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
     const result = await check(); // One collection serves both the regular check and the list.
     if (!result.ok || !latest) return result.ok ? { ok: false, error: '通知がすべてオフです。' } : result;
     const { settings } = await load(), { assignments, site, time } = latest;
-    const pending = pendingAssignments(assignments, settings, time);
-    try { await send(settings.webhookUrl, buildEmbeds([{ kind: 'summary', title: '未提出の課題', assignments: pending }], { site, now: time })); }
+    const pending = pendingAssignments(assignments, settings, time), listed = listedAssignments(pending, settings, time);
+    try { await send(settings.webhookUrl, buildEmbeds([{ kind: 'summary', title: '未提出の課題', ...listed }], { site, now: time })); }
     catch (error) { return { ok: false, error: error.message }; }
-    return { ok: true, pending: pending.length };
+    return { ok: true, pending: pending.length, listed: listed.assignments.length, hidden: listed.hidden };
   }
   return {
     // Checks share one run; a list request waits for it and then sends its own list.

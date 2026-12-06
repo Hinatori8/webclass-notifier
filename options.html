@@ -35,12 +35,14 @@
       <label class="row switch"><span><b>締め切り前に通知（未提出のみ）</b><small>下で指定した時間に、まだ提出していない課題を通知します。</small></span><input id="notify-remind" type="checkbox" checked></label>
       <label class="row"><span><b>締め切りの何時間前に通知するか</b><small>カンマ区切り。例：72, 24, 3（3日前・前日・3時間前）</small></span>
         <input id="notify-hours" type="text" inputmode="decimal" autocomplete="off" value="72, 24, 3"></label>
+      <label class="row"><span><b>一覧に出す課題（締め切りまでの日数）</b><small>未提出の課題の一覧（最初の一覧・「一覧を送る」・<code>!todo</code>）には、締め切りがこの日数以内の課題だけを出します。0にするとすべて出します。新しい課題と締め切り前の通知はこれまでどおり届きます。</small></span>
+        <input id="notify-list-days" type="number" inputmode="numeric" min="0" max="365" step="1" autocomplete="off" value="14"></label>
       <div class="row block"><span><b id="notify-courses-label">通知するコース</b><small>チェックを外したコースの課題は通知しません。変更はすぐに保存されます。</small></span>
         <div id="notify-courses" class="courses" role="group" aria-labelledby="notify-courses-label"><p class="help">「今すぐ確認」を押すとコースが表示されます。</p></div></div>
     </section>
     <details>
       <summary>Discordからの操作（上級者向け・任意）</summary>
-      <p class="help">自分でDiscordのbotを作り、そのトークンを入れると、通知先のチャンネルで <code>!list</code>・<code>!off 3</code>・<code>!on 3</code>・<code>!todo</code>・<code>!help</code> が使えます。botには「Message Content Intent」と、チャンネルの「メッセージを見る」「メッセージ履歴を読む」の権限が必要です。トークンはパスワードと同じ扱いで、他人に見せないでください。</p>
+      <p class="help">自分でDiscordのbotを作り、そのトークンを入れると、通知先のチャンネルで <code>!list</code>・<code>!off 3</code>・<code>!on 3</code>・<code>!todo</code>・<code>!days 30</code>（一覧に出す日数）・<code>!help</code> が使えます。botには「Message Content Intent」と、チャンネルの「メッセージを見る」「メッセージ履歴を読む」の権限が必要です。トークンはパスワードと同じ扱いで、他人に見せないでください。</p>
       <label class="row"><span><b>Botトークン</b><small>Developer Portal の Bot タブで発行したもの</small></span>
         <input id="notify-bot-token" type="password" autocomplete="off" spellcheck="false"></label>
       <p id="notify-discord" class="help"></p>

@@ -9,7 +9,7 @@ h2{font-size:15px;margin:12px 0 4px}summary{cursor:pointer;font-weight:600;paddi
 .row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:16px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
 .row:first-of-type{border-top:0}.row.switch{grid-template-columns:1fr auto}.row.block{display:block}
 .row b{display:block}.row small,.help{display:block;color:var(--muted);font-size:12.5px}
-input[type=url],input[type=text],input[type=password]{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+input[type=url],input[type=text],input[type=password],input[type=number]{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
 input[type=checkbox]{width:20px;height:20px}
 .courses{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:6px 16px;margin-top:10px}
 .course{display:flex;gap:8px;align-items:flex-start;font-size:14px}.course small{color:var(--muted)}.pending{color:#b25b00;font-weight:600}

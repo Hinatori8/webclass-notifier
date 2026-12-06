@@ -158,3 +158,28 @@ test('help and list show the English commands', async () => {
   assert.match(HELP_EMBED.description, /`!todo`/);
   assert.match(courseListEmbed(COURSES, []).description, /`!off 3 5`/);
 });
+
+import { daysMessage } from '../discord-commands.js';
+
+test('!days changes how far ahead the list goes', async () => {
+  assert.deepEqual(parseCommand('!days 30'), { type: 'days', days: 30 });
+  assert.deepEqual(parseCommand('！ｄａｙｓ　７日'), { type: 'days', days: 7 });
+  assert.deepEqual(parseCommand('!days all'), { type: 'days', days: 0 });
+  assert.deepEqual(parseCommand('!days'), { type: 'days', days: null });
+  assert.deepEqual(parseCommand('!days 999'), { type: 'days', days: null, invalid: true });
+  assert.equal(parseCommand('期間 長すぎる'), null, 'ordinary chat is ignored');
+  const s = setup();
+  const commands = createDiscordCommands({ storage: s.storage, fetch: s.fetch, notifier: s.notifier, wait: async () => {} });
+  await commands.poll();
+  s.push({ id: '101', content: '!days 30', author: { bot: false } });
+  await commands.poll();
+  assert.equal(s.values[NOTIFY_SETTINGS_KEY].listDays, 30);
+  assert.match(s.posts[0].content, /締め切りまで30日以内/);
+  s.push({ id: '102', content: '!days', author: { bot: false } });
+  s.push({ id: '103', content: '!days all', author: { bot: false } });
+  await commands.poll();
+  assert.match(s.posts[1].content, /今は一覧に締め切りまで30日以内/);
+  assert.equal(s.values[NOTIFY_SETTINGS_KEY].listDays, 0);
+  assert.match(s.posts[2].content, /すべての未提出の課題/);
+  assert.match(daysMessage(14, { days: null, invalid: true }), /1〜365/);
+});

@@ -1,7 +1,7 @@
 // Optional: change notification settings from Discord with a bot of your own.
 // The extension reads new messages in the notification channel with the bot token (REST, no gateway),
 // so a reply such as "外す 3 5" takes effect within about 30 seconds (instantly while the gateway is connected).
-import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, validWebhook, validBotToken, postWebhook } from './assignment-notify.js';
+import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, MAX_LIST_DAYS, parseListDays, normalizeSettings, validWebhook, validBotToken, postWebhook } from './assignment-notify.js';
 import { splitCourseName } from './course-name.js';
 
 export const COMMAND_ALARM = 'webclass-discord-commands';
@@ -9,7 +9,7 @@ export const COMMAND_INTERVAL_MINUTES = 0.5;
 export const COMMAND_STATE_KEY = 'discordCommandState';
 const API = 'https://discord.com/api/v10';
 
-// Commands: !help, !list, !off 3 5, !on 3, !off all, !on all, !todo.
+// Commands: !help, !list, !off 3 5, !on 3, !off all, !on all, !todo, !days 30, !days all, !days.
 // NFKC turns full-width "！", digits and spaces into ASCII, so either input mode works; "!" is optional.
 // The earlier Japanese words (通知設定, 外す, 戻す, 課題, 使い方) still work as aliases.
 export function parseCommand(text) {
@@ -17,6 +17,14 @@ export function parseCommand(text) {
   if (/^(?:list|ls|通知設定|設定|コース|コース一覧)$/i.test(t)) return { type: 'courses' };
   if (/^(?:todo|課題|課題一覧|未提出|一覧)$/i.test(t)) return { type: 'pending' };
   if (/^(?:help|h|\?|ヘルプ|使い方)$/i.test(t)) return { type: 'help' };
+  // !days 30 / !days all / !days (show the current value). Anything else after it is not a command.
+  const d = t.match(/^(?:days?|日数|表示日数|期間)(?:\s+(.*))?$/i);
+  if (d) {
+    if (!d[1]) return { type: 'days', days: null };
+    const days = parseListDays(d[1]);
+    if (days !== null) return { type: 'days', days };
+    return /^\d+\s*(?:日|d|days?)?$/i.test(d[1].trim()) ? { type: 'days', days: null, invalid: true } : null;
+  }
   const m = t.match(/^(off|on|外す|はずす|除外|オフ|戻す|もどす|オン)(?:[\s,]+|$)(.*)$/i);
   if (!m) return null;
   const rest = m[2].trim(), all = /^(?:all|全部|すべて|全て)$/i.test(rest);
@@ -49,10 +57,18 @@ export const HELP_EMBED = Object.freeze({
     '`!on 3` … 3番のコースを通知する',
     '`!off all` / `!on all` … まとめて切り替え',
     '`!todo` … 未提出の課題の一覧',
+    '`!days 30` … `!todo` などの一覧に、締め切りまで30日以内の課題だけを出す（初期値は14日。`!days all` ですべて、`!days` で今の設定）',
     '`!help` … この使い方',
     '番号は最後に `!list` で表示した番号です。全角・半角、スペース・カンマ区切りのどれでも大丈夫です。'
   ].join('\n')
 });
+
+export function daysMessage(days, command = {}) {
+  const now = days ? `締め切りまで${days}日以内の課題` : 'すべての未提出の課題';
+  if (command.invalid) return `⚠️ 日数は1〜${MAX_LIST_DAYS}で指定してください（すべて出すなら \`!days all\`）。今は一覧に${now}を出しています。`;
+  if (command.days === null || command.days === undefined) return `📅 今は一覧に${now}を出しています。\`!days 30\` のように送ると変えられます（\`!days all\` ですべて）。`;
+  return `📅 一覧に${now}を出すようにしました。\`!todo\` で確認できます。締め切り前の通知と新しい課題の通知は、これまでどおり届きます。`;
+}
 
 export function applyCourseCommand(command, order, excludedIds) {
   const excluded = new Set(excludedIds), changed = [], invalid = [];
@@ -111,6 +127,14 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
       handled++;
       const current = normalizeSettings((await storage.get(NOTIFY_SETTINGS_KEY))[NOTIFY_SETTINGS_KEY]);
       if (command.type === 'help') { await postWebhook(fetchFn, current.webhookUrl, { embeds: [HELP_EMBED] }, wait); continue; }
+      if (command.type === 'days') {
+        if (command.days !== null) {
+          current.listDays = command.days;
+          await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings(current) });
+        }
+        await postWebhook(fetchFn, current.webhookUrl, { content: daysMessage(current.listDays, command) }, wait);
+        continue;
+      }
       if (command.type === 'pending') {
         const result = await notifier.list();
         if (!result.ok) await postWebhook(fetchFn, current.webhookUrl, { content: '⚠️ ' + (result.error || '課題を確認できませんでした。') }, wait);

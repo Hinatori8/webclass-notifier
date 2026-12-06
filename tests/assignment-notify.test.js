@@ -452,3 +452,26 @@ test('expired login: one quiet re-login, then retry; a failed try waits before t
   await createAssignmentNotifier({ storage: store3, fetch: bad.fetch, getSite: async () => SITE, relogin: failing, now: () => clock, wait: async () => {} }).check();
   assert.equal(tries, 0);
 });
+
+import { listedAssignments, parseListDays } from '../assignment-notify.js';
+
+test('the summary list leaves out deadlines further than listDays (default 14), keeps undated ones', () => {
+  assert.equal(normalizeSettings({}).listDays, 14);
+  assert.equal(parseListDays('３０日'), 30);
+  assert.equal(parseListDays('all'), 0);
+  assert.equal(parseListDays('400'), null);
+  assert.equal(normalizeSettings({ listDays: 'x' }).listDays, 14);
+  assert.equal(normalizeSettings({ listDays: 0 }).listDays, 0);
+  const far = a('far', { end: now + 30 * 864e5 }), near = a('near', { end: now + 13 * 864e5 }), none = a('none', { end: null });
+  const listed = listedAssignments([near, far, none], settings, now);
+  assert.deepEqual(listed.assignments.map(x => x.id), ['near', 'none']);
+  assert.equal(listed.hidden, 1);
+  assert.equal(listedAssignments([near, far], normalizeSettings({ listDays: 0 }), now).hidden, 0);
+  const { events } = planNotifications([near, far], {}, settings, now);
+  assert.deepEqual(events[0].assignments.map(x => x.id), ['near']);
+  const [embed] = buildEmbeds(events, { site: SITE, now });
+  assert.match(embed.description, /未提出の課題（1件）/);
+  assert.match(embed.description, /締め切りが14日より先の課題1件は省略しています/);
+  const [empty] = buildEmbeds([{ kind: 'summary', ...listedAssignments([far], settings, now) }], { site: SITE, now });
+  assert.match(empty.description, /^締め切りが14日以内の未提出の課題はありません。/);
+});

@@ -1,6 +1,6 @@
 // Options page: settings, course selection and status.
 import { compareVersions, REPOSITORY_URL } from './update-check.js';
-import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, normalizeSite, siteOrigins, validWebhook, validBotToken, parseHours } from './assignment-notify.js';
+import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, normalizeSite, siteOrigins, validWebhook, validBotToken, parseHours, parseListDays, MAX_LIST_DAYS } from './assignment-notify.js';
 import { splitCourseName } from './course-name.js';
 import { DISCORD_API_ORIGINS } from './discord-commands.js';
 
@@ -30,6 +30,7 @@ function render(settings) {
   $('notify-remind').checked = settings.remind;
   $('notify-autologin').checked = settings.autoLogin;
   $('notify-hours').value = settings.remindHours.join(', ');
+  $('notify-list-days').value = String(settings.listDays);
   renderCourses(); renderDiscord();
 }
 function renderCourses() {
@@ -79,7 +80,9 @@ async function save() {
   if (botToken && !validBotToken(botToken)) throw Error('Botトークンの形式が正しくありません。');
   const hours = parseHours($('notify-hours').value);
   if (!hours.length) throw Error('通知のタイミングは「72, 24, 3」のように時間で入力してください。');
-  const settings = normalizeSettings({ ...current, site, webhookUrl, botToken, publish: $('notify-publish').checked, remind: $('notify-remind').checked, autoLogin: $('notify-autologin').checked, remindHours: hours });
+  const listDays = parseListDays($('notify-list-days').value);
+  if (listDays === null) throw Error(`一覧に出す課題の日数は0〜${MAX_LIST_DAYS}で入力してください（0はすべて）。`);
+  const settings = normalizeSettings({ ...current, site, webhookUrl, botToken, publish: $('notify-publish').checked, remind: $('notify-remind').checked, autoLogin: $('notify-autologin').checked, remindHours: hours, listDays });
   await api.storage.local.set({ [NOTIFY_SETTINGS_KEY]: settings });
   render(settings);
   return settings;
@@ -108,7 +111,7 @@ $('notify-form').addEventListener('submit', event => { event.preventDefault(); r
 $('notify-test').addEventListener('click', () => run('notify-test', 'テストを送信しています…', () => 'Discordにテストを送信しました。'));
 $('notify-check').addEventListener('click', () => run('notify-check', 'WebClassの課題を確認しています…',
   r => r.skipped ? '通知はすべてオフです。' : `確認しました。未提出 ${r.pending ?? 0}件・送信 ${r.sent ?? 0}件`));
-$('notify-list').addEventListener('click', () => run('notify-list', '未提出の課題を集めています…', r => `未提出の課題（${r.pending ?? 0}件）をDiscordに送りました。`));
+$('notify-list').addEventListener('click', () => run('notify-list', '未提出の課題を集めています…', r => r.hidden ? `未提出の課題${r.pending ?? 0}件のうち、締め切りが近い${r.listed ?? 0}件をDiscordに送りました。` : `未提出の課題（${r.pending ?? 0}件）をDiscordに送りました。`));
 $('notify-discord-access').addEventListener('click', async () => {
   const granted = await api.permissions.request({ origins: DISCORD_API_ORIGINS }).catch(() => false);
   status(granted ? 'Discordへのアクセスを許可しました。' : 'Discordへのアクセスが許可されませんでした。');
@@ -123,6 +126,7 @@ api.storage.local.get([NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, 'discordGatewaySta
 api.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes[NOTIFY_STATE_KEY]) renderState(changes[NOTIFY_STATE_KEY].newValue);
+  if (changes[NOTIFY_SETTINGS_KEY]) { current = normalizeSettings(changes[NOTIFY_SETTINGS_KEY].newValue); $('notify-list-days').value = String(current.listDays); }
   if (changes.discordGatewayStatus) { gatewayStatus = changes.discordGatewayStatus.newValue; renderDiscord(); }
   if (changes.discordCommandState) { commandState = changes.discordCommandState.newValue; renderDiscord(); }
 });
