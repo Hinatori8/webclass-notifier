@@ -8,7 +8,7 @@ globalThis.chrome = {
   storage: { local: { get: async keys => Object.fromEntries([keys].flat().filter(k => k in store).map(k => [k, structuredClone(store[k])])), set: async v => Object.assign(store, structuredClone(v)) }, onChanged: listeners() },
   alarms: { get: async name => alarms[name], create: async (name, info) => { alarms[name] = { name, ...info }; }, onAlarm: listeners() },
   permissions: { contains: async () => false },
-  runtime: { id: 'ext', getURL: path => 'chrome-extension://ext/' + path, onMessage: listeners(), onInstalled: listeners(), onStartup: listeners(), openOptionsPage: async () => { opened.push(true); } },
+  runtime: { id: 'ext', getManifest: () => ({ version: '0.2.1' }), getURL: path => 'chrome-extension://ext/' + path, onMessage: listeners(), onInstalled: listeners(), onStartup: listeners(), openOptionsPage: async () => { opened.push(true); } },
   tabs: { create: async () => ({}), remove: async () => {}, onUpdated: listeners(), onRemoved: listeners() },
   windows: { getAll: async () => [], create: async () => ({}), remove: async () => {} },
   action: { onClicked: listeners() }
@@ -20,6 +20,7 @@ test('service worker wiring', async () => {
   await new Promise(r => setTimeout(r, 10));
   assert.equal(alarms['webclass-assignment-check'].periodInMinutes, 30);
   assert.equal(alarms['webclass-discord-commands'].periodInMinutes, 0.5);
+  assert.equal(alarms['webclass-update-check'].periodInMinutes, 360);
   chrome.runtime.onInstalled.list[0]({ reason: 'install' });
   chrome.action.onClicked.list[0]();
   assert.equal(opened.length, 2, 'install and the toolbar button open the settings');
@@ -32,7 +33,7 @@ test('service worker wiring', async () => {
   // Messages from elsewhere are ignored.
   assert.equal(chrome.runtime.onMessage.list[0]({ type: 'notify-check' }, { id: 'ext', url: 'https://evil.example/' }, () => {}), undefined);
   // Alarms run without throwing when nothing is configured.
-  for (const fn of chrome.alarms.onAlarm.list) { fn({ name: 'webclass-assignment-check' }); fn({ name: 'webclass-discord-commands' }); }
+  for (const fn of chrome.alarms.onAlarm.list) { fn({ name: 'webclass-assignment-check' }); fn({ name: 'webclass-discord-commands' }); fn({ name: 'webclass-update-check' }); }
   await new Promise(r => setTimeout(r, 10));
 });
 

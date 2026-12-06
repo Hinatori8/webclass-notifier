@@ -5,6 +5,7 @@
 import { createAssignmentNotifier, NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, NOTIFY_SETTINGS_KEY, normalizeSettings, validBotToken, siteOrigins } from './assignment-notify.js';
 import { createDiscordCommands, parseCommand, COMMAND_ALARM, COMMAND_INTERVAL_MINUTES, DISCORD_API_ORIGINS } from './discord-commands.js';
 import { createDiscordGateway } from './discord-gateway.js';
+import { createUpdateChecker, UPDATE_ALARM, UPDATE_INTERVAL_MINUTES } from './update-check.js';
 
 const settings = async () => normalizeSettings((await chrome.storage.local.get(NOTIFY_SETTINGS_KEY))[NOTIFY_SETTINGS_KEY]);
 
@@ -17,6 +18,11 @@ export const notifier = createAssignmentNotifier({
 export const discordCommands = createDiscordCommands({
   storage: chrome.storage.local, notifier,
   hasAccess: () => chrome.permissions.contains({ origins: DISCORD_API_ORIGINS })
+});
+const updates = createUpdateChecker({
+  storage: chrome.storage.local,
+  currentVersion: chrome.runtime.getManifest().version,
+  getWebhook: async () => (await settings()).webhookUrl
 });
 const gateway = createDiscordGateway({
   getToken: async () => { const s = await settings(); return validBotToken(s.botToken) ? s.botToken : ''; },
@@ -53,9 +59,9 @@ export async function openLoginQuietly(site, { timeoutMs = 25e3 } = {}) {
 }
 
 async function ensureAlarms() {
-  for (const [name, period] of [[NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES], [COMMAND_ALARM, COMMAND_INTERVAL_MINUTES]]) {
+  for (const [name, period, delay] of [[NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, 1], [COMMAND_ALARM, COMMAND_INTERVAL_MINUTES, COMMAND_INTERVAL_MINUTES], [UPDATE_ALARM, UPDATE_INTERVAL_MINUTES, 5]]) {
     const alarm = await chrome.alarms.get(name);
-    if (!alarm || alarm.periodInMinutes !== period) await chrome.alarms.create(name, { delayInMinutes: name === NOTIFY_ALARM ? 1 : period, periodInMinutes: period });
+    if (!alarm || alarm.periodInMinutes !== period) await chrome.alarms.create(name, { delayInMinutes: delay, periodInMinutes: period });
   }
 }
 Promise.resolve().then(ensureAlarms).catch(() => {});
@@ -63,6 +69,7 @@ Promise.resolve().then(() => gateway.ensure()).catch(() => {});
 
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === NOTIFY_ALARM) notifier.check().catch(() => {});
+  if (alarm.name === UPDATE_ALARM) updates.check().catch(() => {});
   if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); discordCommands.poll().catch(() => {}); }
 });
 chrome.storage.onChanged.addListener((changes, area) => {

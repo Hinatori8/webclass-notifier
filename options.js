@@ -1,10 +1,20 @@
 // Options page: settings, course selection and status.
+import { compareVersions, REPOSITORY_URL } from './update-check.js';
 import { NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, normalizeSettings, normalizeSite, siteOrigins, validWebhook, validBotToken, parseHours } from './assignment-notify.js';
 import { splitCourseName } from './course-name.js';
 import { DISCORD_API_ORIGINS } from './discord-commands.js';
 
 const api = chrome;
 try { document.getElementById('version').textContent = 'v' + api.runtime.getManifest().version; } catch {}
+// A newer version found by the background check (see update-check.js).
+api.storage.local.get('updateCheckState').then(({ updateCheckState: u }) => {
+  const current = api.runtime.getManifest().version;
+  if (!u?.latest || compareVersions(u.latest, current) <= 0) return;
+  const link = document.createElement('a');
+  link.href = REPOSITORY_URL; link.target = '_blank'; link.rel = 'noopener noreferrer';
+  link.textContent = ` → v${u.latest} があります（git pull して再読み込み）`;
+  document.getElementById('version').append(link);
+}).catch(() => {});
 const $ = id => document.getElementById(id);
 const status = text => { $('notify-status').textContent = text; };
 const time = ms => new Date(ms).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
