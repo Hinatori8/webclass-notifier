@@ -67,7 +67,8 @@ function renderDiscord() {
   if (!current.botToken) { $('notify-discord').textContent = 'Botトークン未設定（Discordからの操作はオフ）'; $('notify-discord-access').hidden = true; return; }
   const bot = gatewayStatus?.online ? `bot：オンライン（${time(gatewayStatus.time)}から）`
     : `bot：オフライン${gatewayStatus?.error ? `・${gatewayStatus.error}` : gatewayStatus?.time ? `（${time(gatewayStatus.time)}に切断、再接続待ち）` : '（接続中）'}`;
-  const read = commandState?.error ? `チャンネルの読み取り：失敗・${commandState.error}` : commandState?.lastPoll ? `チャンネルの読み取り：${time(commandState.lastPoll)}` : 'チャンネルの読み取り：まだ';
+  const read = gatewayStatus?.online ? 'チャンネルの読み取り：不要（botがオンラインのあいだはメッセージを直接受け取ります）'
+    : commandState?.error ? `チャンネルの読み取り：失敗・${commandState.error}` : commandState?.lastPoll ? `チャンネルの読み取り：${time(commandState.lastPoll)}` : 'チャンネルの読み取り：まだ';
   $('notify-discord').textContent = `${bot}　${read}`;
   api.permissions.contains({ origins: DISCORD_API_ORIGINS }).then(ok => { $('notify-discord-access').hidden = ok; }).catch(() => {});
 }

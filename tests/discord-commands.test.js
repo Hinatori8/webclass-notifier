@@ -201,3 +201,12 @@ test('!ignore adds, !unignore removes, !ignore alone shows the words', async () 
   assert.match(s.posts[0].content, /追加しました.*「学修行動調査」/);
   assert.match(s.posts[2].content, /一覧と通知に出しません/);
 });
+
+import { forbiddenMessage } from '../discord-commands.js';
+
+test('a 403 says which permission is missing', () => {
+  assert.match(forbiddenMessage({ code: 50001, message: 'Missing Access' }), /チャンネルを見る/);
+  assert.match(forbiddenMessage({ code: 50013 }), /メッセージ履歴を読む/);
+  assert.match(forbiddenMessage({ code: 40333, message: 'internal network error' }), /コード40333：internal network error/);
+  assert.match(forbiddenMessage(), /断られました。/);
+});

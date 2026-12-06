@@ -99,6 +99,15 @@ export function applyCourseCommand(command, order, excludedIds) {
   return { excludedCourses: [...excluded], changed, invalid };
 }
 
+// Discord explains a 403 with a JSON code: 50001 = cannot see the channel, 50013 = a permission is missing.
+export function forbiddenMessage(body = {}) {
+  const code = Number(body?.code);
+  if (code === 50001) return 'botが通知先チャンネルを見られません（Discordのコード50001）。botを通知先のサーバーに招待したか、チャンネルの権限でbotに「チャンネルを見る」が許可されているか確認してください。';
+  if (code === 50013) return 'botの権限が足りません（Discordのコード50013）。チャンネルの権限でbotに「メッセージ履歴を読む」を許可してください。';
+  const detail = [code ? `コード${code}` : '', typeof body?.message === 'string' ? body.message.slice(0, 80) : ''].filter(Boolean).join('：');
+  return `Discordにチャンネルの読み取りを断られました${detail ? `（${detail}）` : ''}。チャンネルの権限でbotに「チャンネルを見る」「メッセージ履歴を読む」が許可されているか確認してください。`;
+}
+
 export const DISCORD_API_ORIGINS = ['https://discord.com/api/*'];
 const ACCESS_ERROR = 'Discordのチャンネルを読む許可がありません。拡張機能の設定画面で「Discordへのアクセスを許可」を押してください。';
 
@@ -108,9 +117,12 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
   const discord = async (path, token) => {
     let response;
     try { response = await fetchFn(API + path, { headers: { Authorization: 'Bot ' + token }, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) }); }
-    catch { throw Error('DiscordのAPIに接続できませんでした。拡張機能にdiscord.comへのアクセスが許可されているか確認してください。'); }
+    catch (error) { throw Error(`DiscordのAPIに接続できませんでした（${error?.name || 'エラー'}）。通信が切れていないか、拡張機能にdiscord.comへのアクセスが許可されているか確認してください。`); }
     if (response.status === 401) throw Error('Botトークンが無効です。Developer Portalで再発行してください。');
-    if (response.status === 403) throw Error('botが通知先チャンネルを読めません。botを通知先のサーバーに招待したか、チャンネルでbotに「チャンネルを見る」「メッセージ履歴を読む」が許可されているか確認してください。');
+    if (response.status === 403) {
+      let body = {}; try { body = await response.json(); } catch {}
+      throw Error(forbiddenMessage(body));
+    }
     if (!response.ok) throw Error(`Discordの応答が異常です（${response.status}）。`);
     return response.json();
   };
@@ -219,7 +231,7 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
       const channelId = await channelFor(settings, state);
       if (message.channel_id !== channelId) return { ok: true, handled: 0 };
       const result = await handle([message], { ...state, lastId: state.lastId || '0' });
-      await storage.set({ [COMMAND_STATE_KEY]: { ...state, channelId, webhookUrl: settings.webhookUrl, lastId: result.lastId, listOrder: result.listOrder, lastReceive: Date.now() } });
+      await storage.set({ [COMMAND_STATE_KEY]: { ...state, channelId, webhookUrl: settings.webhookUrl, lastId: result.lastId, listOrder: result.listOrder, lastReceive: Date.now(), error: '', reportedError: '' } });
       return { ok: true, handled: result.handled };
     } catch (error) { return fail(settings, state, error.message); }
   }

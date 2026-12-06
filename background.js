@@ -70,7 +70,7 @@ Promise.resolve().then(() => gateway.ensure()).catch(() => {});
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === NOTIFY_ALARM) notifier.check().catch(() => {});
   if (alarm.name === UPDATE_ALARM) updates.check().catch(() => {});
-  if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); discordCommands.poll().catch(() => {}); }
+  if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); if (!gateway.online) discordCommands.poll().catch(() => {}); }
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) gateway.ensure().catch(() => {});

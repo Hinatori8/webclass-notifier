@@ -22,10 +22,10 @@ const GLOBAL_TIMERS = Object.freeze({
 });
 export function createDiscordGateway({ getToken, onMessage, onStatus = () => {}, WebSocketImpl = globalThis.WebSocket,
   timers = GLOBAL_TIMERS, presenceName = 'WebClassの課題', now = Date.now }) {
-  let ws, beat, retry, seq = null, token = '', fatal = '', fatalAt = 0, backoff = 5000, acked = true;
+  let ws, beat, retry, seq = null, token = '', fatal = '', fatalAt = 0, backoff = 5000, acked = true, ready = false;
   const send = payload => { try { ws?.readyState === 1 && ws.send(JSON.stringify(payload)); } catch {} };
   const stopBeat = () => { if (beat) timers.clearInterval(beat); beat = undefined; };
-  function close(code = 1000) { stopBeat(); const old = ws; ws = undefined; try { old?.close(code); } catch {} }
+  function close(code = 1000) { stopBeat(); ready = false; const old = ws; ws = undefined; try { old?.close(code); } catch {} }
   function schedule() {
     if (retry || fatal) return;
     retry = timers.setTimeout(() => { retry = undefined; ensure().catch(() => {}); }, backoff);
@@ -50,12 +50,12 @@ export function createDiscordGateway({ getToken, onMessage, onStatus = () => {},
       } else if (msg.op === 11) acked = true;
       else if (msg.op === 1) send({ op: 1, d: seq });
       else if (msg.op === 7 || msg.op === 9) { close(4000); schedule(); }
-      else if (msg.op === 0 && msg.t === 'READY') { backoff = 5000; onStatus({ online: true, error: '' }); }
+      else if (msg.op === 0 && msg.t === 'READY') { backoff = 5000; ready = true; onStatus({ online: true, error: '' }); }
       else if (msg.op === 0 && msg.t === 'MESSAGE_CREATE') { try { onMessage(msg.d); } catch {} }
     };
     socket.onclose = event => {
       if (ws !== socket) return;
-      stopBeat(); ws = undefined;
+      stopBeat(); ws = undefined; ready = false;
       if (FATAL.has(event.code)) { fatal = gatewayError(event.code); fatalAt = now(); onStatus({ online: false, error: fatal }); return; }
       onStatus({ online: false, error: '' }); schedule();
     };
@@ -75,5 +75,7 @@ export function createDiscordGateway({ getToken, onMessage, onStatus = () => {},
     connect();
     return true;
   }
-  return { ensure, close: () => { close(); token = ''; }, get connected() { return ws?.readyState === 1; } };
+  return { ensure, close: () => { close(); token = ''; }, get connected() { return ws?.readyState === 1; },
+    // Identified and receiving messages: reading the channel through the API is not needed meanwhile.
+    get online() { return ready && ws?.readyState === 1; } };
 }

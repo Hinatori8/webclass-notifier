@@ -118,3 +118,16 @@ test('a missing Message Content Intent is explained and retried after 10 minutes
   assert.equal(await gateway.ensure(), true, 'tries again once the user had time to fix it');
   assert.equal(sockets.length, 2);
 });
+
+test('online only after READY, and not after the socket closes', async () => {
+  const sockets = [];
+  class FakeSocket { constructor() { this.readyState = 1; sockets.push(this); } send() {} close() { this.readyState = 3; } }
+  const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
+  const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage() {}, WebSocketImpl: FakeSocket, timers });
+  await gateway.ensure();
+  assert.equal(gateway.online, false);
+  sockets[0].onmessage({ data: JSON.stringify({ op: 0, s: 1, t: 'READY', d: {} }) });
+  assert.equal(gateway.online, true);
+  sockets[0].readyState = 3; sockets[0].onclose({ code: 1006 });
+  assert.equal(gateway.online, false);
+});
