@@ -2,13 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 // A small fake of the Chrome APIs the service worker uses.
-const listeners = name => ({ list: [], addListener(fn) { this.list.push(fn); } });
+const listeners = name => ({ list: [], addListener(fn) { this.list.push(fn); }, removeListener(fn) { this.list = this.list.filter(f => f !== fn); } });
 const store = {}, alarms = {}, opened = [];
 globalThis.chrome = {
   storage: { local: { get: async keys => Object.fromEntries([keys].flat().filter(k => k in store).map(k => [k, structuredClone(store[k])])), set: async v => Object.assign(store, structuredClone(v)) }, onChanged: listeners() },
   alarms: { get: async name => alarms[name], create: async (name, info) => { alarms[name] = { name, ...info }; }, onAlarm: listeners() },
   permissions: { contains: async () => false },
-  runtime: { id: 'ext', getURL: path => 'chrome-extension://ext/' + path, onMessage: listeners(), onInstalled: listeners(), openOptionsPage: async () => { opened.push(true); } },
+  runtime: { id: 'ext', getURL: path => 'chrome-extension://ext/' + path, onMessage: listeners(), onInstalled: listeners(), onStartup: listeners(), openOptionsPage: async () => { opened.push(true); } },
+  tabs: { create: async () => ({}), remove: async () => {}, onUpdated: listeners(), onRemoved: listeners() },
+  windows: { getAll: async () => [], create: async () => ({}), remove: async () => {} },
   action: { onClicked: listeners() }
 };
 globalThis.fetch = async url => { throw Error('unexpected network request: ' + url); };
@@ -32,4 +34,41 @@ test('service worker wiring', async () => {
   // Alarms run without throwing when nothing is configured.
   for (const fn of chrome.alarms.onAlarm.list) { fn({ name: 'webclass-assignment-check' }); fn({ name: 'webclass-discord-commands' }); }
   await new Promise(r => setTimeout(r, 10));
+});
+
+test('Chrome starting again schedules a check soon', async () => {
+  await import('../background.js');
+  delete alarms['webclass-assignment-check'];
+  chrome.runtime.onStartup.list[0]();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(alarms['webclass-assignment-check'].delayInMinutes, 1);
+  assert.equal(alarms['webclass-assignment-check'].periodInMinutes, 30);
+});
+
+test('quiet login: a background tab that lands back on WebClass is closed and reported', async () => {
+  const { openLoginQuietly } = await import('../background.js');
+  const SITE = 'https://webclass.example.ac.jp/webclass/';
+  const removed = [], created = [];
+  chrome.windows.getAll = async () => [{ id: 7, focused: true }];
+  chrome.tabs.create = async info => { created.push(info); return { id: 42 }; };
+  chrome.tabs.remove = async id => { removed.push(id); };
+  chrome.tabs.onUpdated.list.length = 0; chrome.tabs.onRemoved.list.length = 0;
+  const pending = openLoginQuietly(SITE, { timeoutMs: 5000 });
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(created[0], { windowId: 7, url: SITE + 'singlesignon.php?auth_mode=SAML', active: false });
+  for (const fn of chrome.tabs.onUpdated.list) fn(42, {}, { status: 'complete', url: 'https://idp.example.ac.jp/login' });
+  for (const fn of [...chrome.tabs.onUpdated.list]) fn(42, {}, { status: 'complete', url: SITE + 'index.php' });
+  assert.equal(await pending, true);
+  assert.deepEqual(removed, [42]);
+  assert.equal(chrome.tabs.onUpdated.list.length + chrome.tabs.onRemoved.list.length, 0, 'listeners are removed afterwards');
+});
+
+test('quiet login: no window open uses a minimized window and gives up after the timeout', async () => {
+  const { openLoginQuietly } = await import('../background.js');
+  const removed = [];
+  chrome.windows.getAll = async () => [];
+  chrome.windows.create = async info => { assert.equal(info.state, 'minimized'); assert.equal(info.focused, false); return { id: 9, tabs: [{ id: 5 }] }; };
+  chrome.windows.remove = async id => { removed.push(id); };
+  assert.equal(await openLoginQuietly('https://webclass.example.ac.jp/webclass/', { timeoutMs: 20 }), false);
+  assert.deepEqual(removed, [9]);
 });

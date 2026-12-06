@@ -31,6 +31,7 @@
     <section>
       <h2>通知</h2>
       <label class="row switch"><span><b>課題が公開されたら通知</b><small>受付開始になった未提出の課題を1回通知します。</small></span><input id="notify-publish" type="checkbox" checked></label>
+      <label class="row switch"><span><b>ログインが切れたら自動で再ログイン</b><small>Chromeを再起動したあとなどに、WebClassのシングルサインオンを裏で開いて自動でログインし直します（数秒だけタブが開きます）。</small></span><input id="notify-autologin" type="checkbox" checked></label>
       <label class="row switch"><span><b>締め切り前に通知（未提出のみ）</b><small>下で指定した時間に、まだ提出していない課題を通知します。</small></span><input id="notify-remind" type="checkbox" checked></label>
       <label class="row"><span><b>締め切りの何時間前に通知するか</b><small>カンマ区切り。例：72, 24, 3（3日前・前日・3時間前）</small></span>
         <input id="notify-hours" type="text" inputmode="decimal" autocomplete="off" value="72, 24, 3"></label>

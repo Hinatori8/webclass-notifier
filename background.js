@@ -11,7 +11,8 @@ const settings = async () => normalizeSettings((await chrome.storage.local.get(N
 export const notifier = createAssignmentNotifier({
   storage: chrome.storage.local,
   getSite: async () => (await settings()).site,
-  hasAccess: site => chrome.permissions.contains({ origins: siteOrigins(site) })
+  hasAccess: site => chrome.permissions.contains({ origins: siteOrigins(site) }),
+  relogin: site => openLoginQuietly(site)
 });
 export const discordCommands = createDiscordCommands({
   storage: chrome.storage.local, notifier,
@@ -22,6 +23,34 @@ const gateway = createDiscordGateway({
   onMessage: message => { if (!message?.author?.bot && !message?.webhook_id && parseCommand(message?.content)) discordCommands.receive(message).catch(() => {}); },
   onStatus: status => chrome.storage.local.set({ discordGatewayStatus: { ...status, time: Date.now() } }).catch(() => {})
 });
+
+// Opens WebClass's single sign-on page out of the way, waits until it lands back on WebClass, and closes it.
+// When the identity provider still remembers the student this signs in without any input; otherwise it times out.
+export async function openLoginQuietly(site, { timeoutMs = 25e3 } = {}) {
+  const url = new URL('singlesignon.php?auth_mode=SAML', site).href;
+  const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+  const target = windows.find(w => w.focused) || windows[0];
+  // With every window closed (Chrome running in the background) a minimized window is used instead of a tab.
+  const opened = target
+    ? { tab: await chrome.tabs.create({ windowId: target.id, url, active: false }) }
+    : await chrome.windows.create({ url, state: 'minimized', focused: false, type: 'normal' }).then(w => ({ window: w, tab: w.tabs?.[0] }));
+  const tabId = opened.tab?.id;
+  if (tabId == null) return false;
+  const back = tab => tab?.status === 'complete' && String(tab.url || '').startsWith(site) && !/singlesignon\.php|login\.php/i.test(tab.url);
+  try {
+    return await new Promise(resolve => {
+      const done = value => { clearTimeout(timer); chrome.tabs.onUpdated.removeListener(listen); chrome.tabs.onRemoved.removeListener(gone); resolve(value); };
+      const listen = (id, _change, tab) => { if (id === tabId && back(tab)) setTimeout(() => done(true), 1500); };
+      const gone = id => { if (id === tabId) done(false); };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      chrome.tabs.onUpdated.addListener(listen);
+      chrome.tabs.onRemoved.addListener(gone);
+    });
+  } finally {
+    if (opened.window) await chrome.windows.remove(opened.window.id).catch(() => {});
+    else await chrome.tabs.remove(tabId).catch(() => {});
+  }
+}
 
 async function ensureAlarms() {
   for (const [name, period] of [[NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES], [COMMAND_ALARM, COMMAND_INTERVAL_MINUTES]]) {
@@ -39,6 +68,8 @@ chrome.alarms.onAlarm.addListener(alarm => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) gateway.ensure().catch(() => {});
 });
+// Chrome was started again (for example after the Mac restarted): check soon instead of waiting up to 30 minutes.
+chrome.runtime.onStartup.addListener(() => { chrome.alarms.create(NOTIFY_ALARM, { delayInMinutes: 1, periodInMinutes: NOTIFY_INTERVAL_MINUTES }).catch(() => {}); });
 chrome.runtime.onInstalled.addListener(details => {
   if (details.reason === 'install') chrome.runtime.openOptionsPage().catch(() => {});
 });

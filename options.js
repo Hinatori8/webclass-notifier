@@ -18,6 +18,7 @@ function render(settings) {
   $('notify-bot-token').value = settings.botToken;
   $('notify-publish').checked = settings.publish;
   $('notify-remind').checked = settings.remind;
+  $('notify-autologin').checked = settings.autoLogin;
   $('notify-hours').value = settings.remindHours.join(', ');
   renderCourses(); renderDiscord();
 }
@@ -68,7 +69,7 @@ async function save() {
   if (botToken && !validBotToken(botToken)) throw Error('Botトークンの形式が正しくありません。');
   const hours = parseHours($('notify-hours').value);
   if (!hours.length) throw Error('通知のタイミングは「72, 24, 3」のように時間で入力してください。');
-  const settings = normalizeSettings({ ...current, site, webhookUrl, botToken, publish: $('notify-publish').checked, remind: $('notify-remind').checked, remindHours: hours });
+  const settings = normalizeSettings({ ...current, site, webhookUrl, botToken, publish: $('notify-publish').checked, remind: $('notify-remind').checked, autoLogin: $('notify-autologin').checked, remindHours: hours });
   await api.storage.local.set({ [NOTIFY_SETTINGS_KEY]: settings });
   render(settings);
   return settings;

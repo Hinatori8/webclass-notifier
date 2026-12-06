@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseJST, formatJST, remainingText, academicYear, normalizeSettings, validWebhook, planNotifications, collectAssignments,
-  createAssignmentNotifier, LoginRequiredError, NOTIFY_STATE_KEY, NOTIFY_SETTINGS_KEY, buildEmbeds } from '../assignment-notify.js';
+  createAssignmentNotifier, LoginRequiredError, RELOGIN_RETRY_MS, NOTIFY_STATE_KEY, NOTIFY_SETTINGS_KEY, buildEmbeds } from '../assignment-notify.js';
 
 const SITE = 'https://webclass.example.ac.jp/webclass/';
 const HOOK = 'https://discord.com/api/webhooks/123/abc-DEF_1';
@@ -422,4 +422,33 @@ test('WebClass URL setting', async () => {
   assert.equal(normalizeSite('https://user:pass@example.ac.jp/'), '');
   assert.equal(normalizeSettings({ site: 'nonsense' }).site, DEFAULT_SITE);
   assert.deepEqual(siteOrigins('https://webclass.example.ac.jp/webclass/'), ['https://webclass.example.ac.jp/*']);
+});
+
+test('expired login: one quiet re-login, then retry; a failed try waits before the next', async () => {
+  const good = webclass(), bad = webclass({ login: true });
+  let signedIn = false, tries = 0, clock = now;
+  const fetch = (url, options) => (signedIn ? good : bad).fetch(url, options);
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const relogin = async site => { assert.equal(site, SITE); tries++; signedIn = true; return true; };
+  const notifier = createAssignmentNotifier({ storage, fetch, getSite: async () => SITE, relogin, now: () => clock, wait: async () => {} });
+  const result = await notifier.check();
+  assert.equal(result.ok, true); assert.equal(tries, 1);
+  assert.equal(bad.calls.filter(c => c.url === HOOK).length + good.calls.filter(c => c.url === HOOK && /ログイン/.test(c.options.body)).length, 0, 'no login warning');
+
+  // The identity provider wants a password: warn once, and do not reopen the page every 30 minutes.
+  signedIn = false;
+  const failing = async () => { tries++; return true; };
+  const store2 = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const n2 = createAssignmentNotifier({ storage: store2, fetch: bad.fetch, getSite: async () => SITE, relogin: failing, now: () => clock, wait: async () => {} });
+  tries = 0;
+  assert.equal((await n2.check()).ok, false); assert.equal(tries, 1);
+  clock += 30 * 60e3; await n2.check(); assert.equal(tries, 1, 'not retried right away');
+  clock += RELOGIN_RETRY_MS; await n2.check(); assert.equal(tries, 2, 'retried after the wait');
+  assert.equal(bad.calls.filter(c => c.url === HOOK).length, 1, 'login warning only once');
+
+  // Turned off in the settings: never opened.
+  const store3 = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK, autoLogin: false } });
+  tries = 0;
+  await createAssignmentNotifier({ storage: store3, fetch: bad.fetch, getSite: async () => SITE, relogin: failing, now: () => clock, wait: async () => {} }).check();
+  assert.equal(tries, 0);
 });

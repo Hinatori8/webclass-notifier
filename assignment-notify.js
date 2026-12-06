@@ -44,6 +44,7 @@ export function normalizeSettings(value = {}) {
     botToken: typeof value.botToken === 'string' ? value.botToken.trim() : '',
     publish: value.publish !== false,
     remind: value.remind !== false,
+    autoLogin: value.autoLogin !== false,
     remindHours: hours.length ? hours : [...NOTIFY_DEFAULTS.remindHours],
     excludedCourses: Array.isArray(value.excludedCourses) ? [...new Set(value.excludedCourses.filter(id => typeof id === 'string' && id))].slice(0, 500) : []
   };
@@ -468,7 +469,11 @@ export async function postWebhook(fetchFn, url, body, wait = ms => new Promise(r
   throw Error('Discordの送信制限にかかりました。しばらくしてから再試行します。');
 }
 
-export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) => fetch(...args), getSite, hasAccess = async () => true, now = Date.now, wait }) {
+// A failed automatic re-login (for example when the identity provider wants a password) is retried after this.
+export const RELOGIN_RETRY_MS = 6 * 60 * 60e3;
+
+// relogin(site) restores the WebClass session if it can (the browser's single sign-on) and resolves true when it tried.
+export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) => fetch(...args), getSite, hasAccess = async () => true, relogin, now = Date.now, wait }) {
   let latest, checking, queue = Promise.resolve();
   const serial = fn => { const job = queue.then(fn); queue = job.catch(() => {}); return job; };
   const load = async () => {
@@ -492,20 +497,34 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
     }
     let assignments, courses;
     latest = undefined;
-    try { ({ assignments, courses } = await collectAssignments({ fetch: fetchFn, site, now: time })); latest = { assignments, site, time }; }
+    const collect = () => collectAssignments({ fetch: fetchFn, site, now: time });
+    let reloginAt = state.reloginAt;
+    try {
+      try { ({ assignments, courses } = await collect()); }
+      catch (error) {
+        // Chrome forgets the WebClass session when it quits: sign in again through single sign-on once, then retry.
+        const due = !(time - reloginAt < RELOGIN_RETRY_MS);
+        if (!(error instanceof LoginRequiredError) || !relogin || !settings.autoLogin || !due) throw error;
+        reloginAt = time;
+        if (!await relogin(site).catch(() => false)) throw error;
+        ({ assignments, courses } = await collect());
+      }
+      latest = { assignments, site, time };
+    }
     catch (error) {
       if (!(error instanceof LoginRequiredError)) return status({ ok: false, error: error.message });
+      const failed = { ...state, reloginAt };
       if (!state.loginNotified) {
         try { await send(settings.webhookUrl, [], '⚠️ WebClassのログインが切れているため課題を確認できません。ChromeでWebClassを一度開いてログインしてください。'); }
-        catch (sendError) { return status({ ok: false, error: sendError.message }); }
+        catch (sendError) { return status({ ok: false, error: sendError.message }, failed); }
       }
-      return status({ ok: false, error: 'WebClassのログインが切れています。WebClassを開いてログインしてください。' }, { ...state, loginNotified: true });
+      return status({ ok: false, error: 'WebClassのログインが切れています。WebClassを開いてログインしてください。' }, { ...failed, loginNotified: true });
     }
     const { events, state: next } = planNotifications(assignments, state, settings, time);
     try { await send(settings.webhookUrl, buildEmbeds(events, { site, now: time })); }
     catch (error) { return status({ ok: false, error: error.message }, { ...state, loginNotified: false }); }
     const pending = pendingAssignments(assignments, settings, time).length;
-    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time) }, { ...next, loginNotified: false, accessNotified: false });
+    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time) }, { ...next, loginNotified: false, accessNotified: false, reloginAt: undefined });
   }
   async function sendList() {
     const result = await check(); // One collection serves both the regular check and the list.
