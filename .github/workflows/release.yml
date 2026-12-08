@@ -1,0 +1,56 @@
+name: Release
+# When main carries a version that has no release yet, publish one:
+# notes from that version's section in CHANGELOG.md, plus a ZIP of just the extension.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Read the version
+        id: version
+        run: |
+          version=$(node -p "require('./manifest.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.exists == 'false'
+        run: npm test
+      - name: Write the notes and the ZIP
+        if: steps.version.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The "## vX.Y.Z" section of CHANGELOG.md, up to the next "## ".
+          awk -v head="## v$VERSION" '$0 == head {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            # No section written: fall back to the commit subjects since the previous release.
+            previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+            git log --no-merges --format='- %s' ${previous:+$previous..}HEAD > notes.md
+          fi
+          cat >> notes.md <<NOTES
+
+          ---
+          **更新のしかた**：\`git clone\` で入れた場合は拡張機能のフォルダで \`git pull\`。ZIP で入れた場合は下の **webclass-notifier-v$VERSION.zip** を同じフォルダに上書き。そのあと \`chrome://extensions\` でこの拡張機能の再読み込みボタン（↻）を押してください。
+          NOTES
+          zip -qr "webclass-notifier-v$VERSION.zip" manifest.json *.js options.html options.css icons LICENSE README.md CHANGELOG.md
+      - name: Publish the release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: gh release create "v$VERSION" "webclass-notifier-v$VERSION.zip" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md

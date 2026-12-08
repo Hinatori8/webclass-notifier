@@ -27,7 +27,7 @@ WebClass の課題を Discord に通知する Chrome 拡張機能です。
 
 ## インストール
 
-1. このリポジトリを `git clone` するか、「Code → Download ZIP」で取得して展開します。
+1. このリポジトリを `git clone` するか、[Releases](https://github.com/Hinatori8/webclass-notifier/releases/latest) の `webclass-notifier-v….zip` をダウンロードして展開します。
 2. Chrome で `chrome://extensions` を開き、右上の「デベロッパーモード」をオンにします。
 3. 「パッケージ化されていない拡張機能を読み込む」で、取得したフォルダを選びます。
 4. 設定画面が開きます（あとからは拡張機能のアイコンを押すと開きます）。
@@ -36,8 +36,10 @@ WebClass の課題を Discord に通知する Chrome 拡張機能です。
 
 新しいバージョンを公開すると、6 時間以内に Discord に「新しいバージョンがあります」と 1 回だけ届きます（設定画面のバージョン表示の横にも出ます）。届いたら次のように更新してください。設定と通知の記録はそのまま残ります。
 
-1. `git clone` で入れた場合は、拡張機能のフォルダで `git pull` を実行します。ZIP で入れた場合は、新しい ZIP をダウンロードして同じフォルダに上書きします。
+1. `git clone` で入れた場合は、拡張機能のフォルダで `git pull` を実行します。ZIP で入れた場合は、[Releases](https://github.com/Hinatori8/webclass-notifier/releases/latest) から新しい ZIP をダウンロードして同じフォルダに上書きします。
 2. `chrome://extensions` で、この拡張機能の再読み込みボタン（↻）を押します。
+
+各バージョンの変更点は [Releases](https://github.com/Hinatori8/webclass-notifier/releases) と [CHANGELOG.md](CHANGELOG.md) にあります。Discord の通知にもそのバージョンの Releases へのリンクが付きます。
 
 更新の確認では、GitHub 上のこのリポジトリの `manifest.json`（バージョン番号）だけを読みます。
 

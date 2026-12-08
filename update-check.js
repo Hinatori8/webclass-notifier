@@ -24,7 +24,7 @@ export function updateMessage(latest, current) {
     '・`git clone` で入れた場合：拡張機能のフォルダで `git pull` を実行',
     '・ZIP で入れた場合：新しい ZIP をダウンロードして、同じフォルダに上書き',
     '・そのあと `chrome://extensions` で、この拡張機能の再読み込みボタン（↻）を押す',
-    `変更内容：<${REPOSITORY_URL}/commits/main>`
+    `変更内容：<${REPOSITORY_URL}/releases/tag/v${latest}>`
   ].join('\n');
 }
 
