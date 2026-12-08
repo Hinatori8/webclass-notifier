@@ -61,7 +61,7 @@ export async function openLoginQuietly(site, { timeoutMs = 25e3 } = {}) {
 // A one-off check soon after install, update or Chrome starting, without moving the regular check off the :00/:30 grid.
 export const NOTIFY_SOON_ALARM = NOTIFY_ALARM + '-soon';
 
-// The regular check fires on :00 and :30. Chrome lets a repeating alarm drift (for example after the Mac slept),
+// The regular check fires on :00 and :30. Chrome lets a repeating alarm drift (for example after the computer slept),
 // so an alarm that is off the grid is set back on it.
 async function ensureNotifyAlarm({ soon = false } = {}) {
   const alarm = await chrome.alarms.get(NOTIFY_ALARM);
@@ -93,7 +93,7 @@ chrome.alarms.onAlarm.addListener(alarm => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) gateway.ensure().catch(() => {});
 });
-// Chrome was started again (for example after the Mac restarted): check soon instead of waiting up to 30 minutes.
+// Chrome was started again (for example after the computer restarted): check soon instead of waiting up to 30 minutes.
 chrome.runtime.onStartup.addListener(() => { ensureNotifyAlarm({ soon: true }).catch(() => {}); });
 chrome.runtime.onInstalled.addListener(details => {
   if (details.reason === 'install') chrome.runtime.openOptionsPage().catch(() => {});
