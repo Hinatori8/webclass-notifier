@@ -1,8 +1,8 @@
 // WebClass 課題通知 — service worker.
-// Every 30 minutes: read the student's own assignment data from WebClass with the browser's session,
+// Every 30 minutes, on :00 and :30: read the student's own assignment data from WebClass with the browser's session,
 // and post new assignments / deadline reminders to a Discord webhook.
 // Optional: with a bot token, commands such as !list / !off 3 work from the Discord channel.
-import { createAssignmentNotifier, NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, NOTIFY_SETTINGS_KEY, normalizeSettings, validBotToken, siteOrigins } from './assignment-notify.js';
+import { createAssignmentNotifier, NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, NOTIFY_SETTINGS_KEY, nextNotifySlot, onNotifySlot, normalizeSettings, validBotToken, siteOrigins } from './assignment-notify.js';
 import { createDiscordCommands, parseCommand, COMMAND_ALARM, COMMAND_INTERVAL_MINUTES, DISCORD_API_ORIGINS } from './discord-commands.js';
 import { createDiscordGateway } from './discord-gateway.js';
 import { createUpdateChecker, UPDATE_ALARM, UPDATE_INTERVAL_MINUTES } from './update-check.js';
@@ -58,8 +58,25 @@ export async function openLoginQuietly(site, { timeoutMs = 25e3 } = {}) {
   }
 }
 
+// A one-off check soon after install, update or Chrome starting, without moving the regular check off the :00/:30 grid.
+export const NOTIFY_SOON_ALARM = NOTIFY_ALARM + '-soon';
+
+// The regular check fires on :00 and :30. Chrome lets a repeating alarm drift (for example after the Mac slept),
+// so an alarm that is off the grid is set back on it.
+async function ensureNotifyAlarm({ soon = false } = {}) {
+  const alarm = await chrome.alarms.get(NOTIFY_ALARM);
+  const aligned = alarm && alarm.periodInMinutes === NOTIFY_INTERVAL_MINUTES && onNotifySlot(alarm.scheduledTime);
+  if (!aligned) {
+    await chrome.alarms.create(NOTIFY_ALARM, { when: nextNotifySlot(Date.now()), periodInMinutes: NOTIFY_INTERVAL_MINUTES });
+    // Moving from the old unaligned schedule could leave up to 30 minutes unchecked: check once soon as well.
+    soon = true;
+  }
+  if (soon) await chrome.alarms.create(NOTIFY_SOON_ALARM, { delayInMinutes: 1 });
+}
+
 async function ensureAlarms() {
-  for (const [name, period, delay] of [[NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, 1], [COMMAND_ALARM, COMMAND_INTERVAL_MINUTES, COMMAND_INTERVAL_MINUTES], [UPDATE_ALARM, UPDATE_INTERVAL_MINUTES, 5]]) {
+  await ensureNotifyAlarm();
+  for (const [name, period, delay] of [[COMMAND_ALARM, COMMAND_INTERVAL_MINUTES, COMMAND_INTERVAL_MINUTES], [UPDATE_ALARM, UPDATE_INTERVAL_MINUTES, 5]]) {
     const alarm = await chrome.alarms.get(name);
     if (!alarm || alarm.periodInMinutes !== period) await chrome.alarms.create(name, { delayInMinutes: delay, periodInMinutes: period });
   }
@@ -68,7 +85,8 @@ Promise.resolve().then(ensureAlarms).catch(() => {});
 Promise.resolve().then(() => gateway.ensure()).catch(() => {});
 
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === NOTIFY_ALARM) notifier.check().catch(() => {});
+  if (alarm.name === NOTIFY_ALARM || alarm.name === NOTIFY_SOON_ALARM) notifier.check().catch(() => {});
+  if (alarm.name === NOTIFY_ALARM) ensureNotifyAlarm().catch(() => {});
   if (alarm.name === UPDATE_ALARM) updates.check().catch(() => {});
   if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); if (!gateway.online) discordCommands.poll().catch(() => {}); }
 });
@@ -76,7 +94,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) gateway.ensure().catch(() => {});
 });
 // Chrome was started again (for example after the Mac restarted): check soon instead of waiting up to 30 minutes.
-chrome.runtime.onStartup.addListener(() => { chrome.alarms.create(NOTIFY_ALARM, { delayInMinutes: 1, periodInMinutes: NOTIFY_INTERVAL_MINUTES }).catch(() => {}); });
+chrome.runtime.onStartup.addListener(() => { ensureNotifyAlarm({ soon: true }).catch(() => {}); });
 chrome.runtime.onInstalled.addListener(details => {
   if (details.reason === 'install') chrome.runtime.openOptionsPage().catch(() => {});
 });

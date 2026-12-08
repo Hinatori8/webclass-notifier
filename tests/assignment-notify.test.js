@@ -494,3 +494,14 @@ test('course evaluation surveys are not treated as assignments', () => {
   r = planNotifications([a('1'), survey('s1'), survey('s2')], r.state, normalizeSettings({ webhookUrl: HOOK, ignoredKeywords: [] }), now + 120e3);
   assert.deepEqual(r.events, [], 'clearing the list does not announce old surveys');
 });
+
+test('checks are on the :00/:30 grid', async () => {
+  const { nextNotifySlot, onNotifySlot } = await import('../assignment-notify.js');
+  const at = (h, m, sec = 0) => Date.UTC(2026, 11, 8, h - 9, m, sec); // JST
+  assert.equal(nextNotifySlot(at(23, 47)), at(24, 0));
+  assert.equal(nextNotifySlot(at(12, 0)), at(12, 30), 'exactly on a slot: the next one');
+  assert.equal(nextNotifySlot(at(12, 0, 1)), at(12, 30));
+  assert.equal(nextNotifySlot(at(12, 29, 59)), at(12, 30));
+  assert.ok(onNotifySlot(at(12, 30)) && onNotifySlot(at(12, 30, 40)) && onNotifySlot(at(12, 29, 30)));
+  assert.ok(!onNotifySlot(at(12, 17)) && !onNotifySlot(at(12, 32)));
+});
