@@ -102,7 +102,7 @@ async function run(type, busy, done, access = Promise.resolve(true)) {
     const granted = await access;
     const settings = await save();
     if (!granted) { status('保存しました。ただしWebClassへのアクセスが許可されていないため、課題を確認できません。もう一度「保存」を押して許可してください。'); return; }
-    if (!type) { status(settings.webhookUrl ? '保存しました。30分ごとに課題を確認します。' : '保存しました。Webhook URLを入れると通知が始まります。'); return; }
+    if (!type) { status(settings.webhookUrl ? '保存しました。毎時0分と30分に課題を確認します。' : '保存しました。Webhook URLを入れると通知が始まります。'); return; }
     const result = await api.runtime.sendMessage({ type });
     status(result?.ok ? done(result) : '失敗しました：' + (result?.error || '不明なエラー'));
   } catch (error) { status('失敗しました：' + error.message); }

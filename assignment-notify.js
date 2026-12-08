@@ -6,6 +6,14 @@ export const NOTIFY_SETTINGS_KEY = 'notifySettings';
 export const NOTIFY_STATE_KEY = 'assignmentNotifyState';
 export const NOTIFY_ALARM = 'webclass-assignment-check';
 export const NOTIFY_INTERVAL_MINUTES = 30;
+// Checks run on the clock's :00 and :30 (12:00, 12:30, 13:00 …), so a 24-hour reminder for a deadline on the hour
+// arrives at that hour instead of up to 30 minutes later. JST is a whole number of hours from UTC, so the grid is the same.
+export const NOTIFY_SLOT_MS = NOTIFY_INTERVAL_MINUTES * 60e3;
+export const nextNotifySlot = now => (Math.floor(now / NOTIFY_SLOT_MS) + 1) * NOTIFY_SLOT_MS;
+export function onNotifySlot(time, toleranceMs = 60e3) {
+  const r = ((time % NOTIFY_SLOT_MS) + NOTIFY_SLOT_MS) % NOTIFY_SLOT_MS;
+  return r <= toleranceMs || NOTIFY_SLOT_MS - r <= toleranceMs;
+}
 export const DEFAULT_SITE = 'https://webclass.tcu.ac.jp/webclass/';
 export const NOTIFY_DEFAULTS = Object.freeze({ site: DEFAULT_SITE, webhookUrl: '', botToken: '', publish: true, remind: true, remindHours: [72, 24, 3], listDays: 14, excludedCourses: [],
   // Course evaluation surveys appear in every course at the end of a term; they are not assignments.

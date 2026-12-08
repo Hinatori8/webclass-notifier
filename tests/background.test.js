@@ -6,7 +6,7 @@ const listeners = name => ({ list: [], addListener(fn) { this.list.push(fn); }, 
 const store = {}, alarms = {}, opened = [];
 globalThis.chrome = {
   storage: { local: { get: async keys => Object.fromEntries([keys].flat().filter(k => k in store).map(k => [k, structuredClone(store[k])])), set: async v => Object.assign(store, structuredClone(v)) }, onChanged: listeners() },
-  alarms: { get: async name => alarms[name], create: async (name, info) => { alarms[name] = { name, ...info }; }, onAlarm: listeners() },
+  alarms: { get: async name => alarms[name], create: async (name, info) => { alarms[name] = { name, ...info, ...(info.when ? { scheduledTime: info.when } : {}) }; }, onAlarm: listeners() },
   permissions: { contains: async () => false },
   runtime: { id: 'ext', getManifest: () => ({ version: '0.2.1' }), getURL: path => 'chrome-extension://ext/' + path, onMessage: listeners(), onInstalled: listeners(), onStartup: listeners(), openOptionsPage: async () => { opened.push(true); } },
   tabs: { create: async () => ({}), remove: async () => {}, onUpdated: listeners(), onRemoved: listeners() },
@@ -19,6 +19,10 @@ test('service worker wiring', async () => {
   await import('../background.js');
   await new Promise(r => setTimeout(r, 10));
   assert.equal(alarms['webclass-assignment-check'].periodInMinutes, 30);
+  const first = alarms['webclass-assignment-check'].when;
+  assert.equal(first % (30 * 60e3), 0, 'the regular check is on :00 or :30');
+  assert.ok(first > Date.now() && first - Date.now() <= 30 * 60e3);
+  assert.equal(alarms['webclass-assignment-check-soon'].delayInMinutes, 1, 'and one check runs soon');
   assert.equal(alarms['webclass-discord-commands'].periodInMinutes, 0.5);
   assert.equal(alarms['webclass-update-check'].periodInMinutes, 360);
   chrome.runtime.onInstalled.list[0]({ reason: 'install' });
@@ -37,13 +41,23 @@ test('service worker wiring', async () => {
   await new Promise(r => setTimeout(r, 10));
 });
 
-test('Chrome starting again schedules a check soon', async () => {
+test('Chrome starting again schedules a check soon and keeps the :00/:30 grid', async () => {
   await import('../background.js');
-  delete alarms['webclass-assignment-check'];
+  delete alarms['webclass-assignment-check']; delete alarms['webclass-assignment-check-soon'];
   chrome.runtime.onStartup.list[0]();
   await new Promise(r => setTimeout(r, 10));
-  assert.equal(alarms['webclass-assignment-check'].delayInMinutes, 1);
+  assert.equal(alarms['webclass-assignment-check-soon'].delayInMinutes, 1);
   assert.equal(alarms['webclass-assignment-check'].periodInMinutes, 30);
+  assert.equal(alarms['webclass-assignment-check'].when % (30 * 60e3), 0);
+});
+
+test('a regular check that drifted off :00/:30 is set back on the grid', async () => {
+  await import('../background.js');
+  const slot = 30 * 60e3, drifted = (Math.floor(Date.now() / slot) + 1) * slot + 17 * 60e3;
+  alarms['webclass-assignment-check'] = { name: 'webclass-assignment-check', periodInMinutes: 30, scheduledTime: drifted };
+  for (const fn of chrome.alarms.onAlarm.list) fn({ name: 'webclass-assignment-check' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(alarms['webclass-assignment-check'].when % slot, 0);
 });
 
 test('quiet login: a background tab that lands back on WebClass is closed and reported', async () => {
