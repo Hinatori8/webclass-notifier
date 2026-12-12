@@ -8,6 +8,13 @@ export const COMMAND_ALARM = 'webclass-discord-commands';
 export const COMMAND_INTERVAL_MINUTES = 0.5;
 export const COMMAND_STATE_KEY = 'discordCommandState';
 const API = 'https://discord.com/api/v10';
+// Network trouble (the computer waking from sleep, Wi-Fi switching) and Discord's own hiccups go away by themselves,
+// so they are posted to the channel only when they last this long.
+export const TRANSIENT_REPORT_MS = 10 * 60000;
+const transientError = message => Object.assign(Error(message), { transient: true });
+// 40333 = "internal network error": Discord (Cloudflare) rejected the request for a moment; not a channel permission.
+export const TRANSIENT_DISCORD_CODES = new Set([40333]);
+const transientStatus = status => status === 429 || status >= 500;
 
 // Commands: !help, !list, !off 3 5, !on 3, !off all, !on all, !todo, !days 30, !days all, !days,
 // !ignore 授業アンケート, !unignore 授業アンケート, !ignore.
@@ -104,6 +111,7 @@ export function forbiddenMessage(body = {}) {
   const code = Number(body?.code);
   if (code === 50001) return 'botが通知先チャンネルを見られません（Discordのコード50001）。botを通知先のサーバーに招待したか、チャンネルの権限でbotに「チャンネルを見る」が許可されているか確認してください。';
   if (code === 50013) return 'botの権限が足りません（Discordのコード50013）。チャンネルの権限でbotに「メッセージ履歴を読む」を許可してください。';
+  if (TRANSIENT_DISCORD_CODES.has(code)) return `Discord側で一時的な通信エラーが起きています（コード${code}）。設定を変える必要はありません。しばらくすると自動で戻ります。`;
   const detail = [code ? `コード${code}` : '', typeof body?.message === 'string' ? body.message.slice(0, 80) : ''].filter(Boolean).join('：');
   return `Discordにチャンネルの読み取りを断られました${detail ? `（${detail}）` : ''}。チャンネルの権限でbotに「チャンネルを見る」「メッセージ履歴を読む」が許可されているか確認してください。`;
 }
@@ -111,28 +119,38 @@ export function forbiddenMessage(body = {}) {
 export const DISCORD_API_ORIGINS = ['https://discord.com/api/*'];
 const ACCESS_ERROR = 'Discordのチャンネルを読む許可がありません。拡張機能の設定画面で「Discordへのアクセスを許可」を押してください。';
 
-export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => fetch(...args), notifier, wait, hasAccess = async () => true }) {
+export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => fetch(...args), notifier, wait, hasAccess = async () => true,
+  isOnline = () => globalThis.navigator?.onLine !== false, now = Date.now }) {
   let queue = Promise.resolve();
   const serial = fn => { const job = queue.then(fn); queue = job.catch(() => {}); return job; };
   const discord = async (path, token) => {
     let response;
     try { response = await fetchFn(API + path, { headers: { Authorization: 'Bot ' + token }, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) }); }
-    catch (error) { throw Error(`DiscordのAPIに接続できませんでした（${error?.name || 'エラー'}）。通信が切れていないか、拡張機能にdiscord.comへのアクセスが許可されているか確認してください。`); }
+    catch (error) { throw transientError(`DiscordのAPIに接続できませんでした（${error?.name || 'エラー'}）。通信が切れていないか、拡張機能にdiscord.comへのアクセスが許可されているか確認してください。`); }
     if (response.status === 401) throw Error('Botトークンが無効です。Developer Portalで再発行してください。');
     if (response.status === 403) {
       let body = {}; try { body = await response.json(); } catch {}
-      throw Error(forbiddenMessage(body));
+      const message = forbiddenMessage(body);
+      throw TRANSIENT_DISCORD_CODES.has(Number(body?.code)) ? transientError(message) : Error(message);
     }
-    if (!response.ok) throw Error(`Discordの応答が異常です（${response.status}）。`);
-    return response.json();
+    if (!response.ok) {
+      const message = `Discordの応答が異常です（${response.status}）。`;
+      throw transientStatus(response.status) ? transientError(message) : Error(message);
+    }
+    try { return await response.json(); }
+    catch (error) { throw transientError(`Discordの応答を読み取れませんでした（${error?.name || 'エラー'}）。`); }
   };
   async function channelFor(settings, state) {
     if (state.channelId && state.webhookUrl === settings.webhookUrl) return state.channelId;
     let response;
     try { response = await fetchFn(settings.webhookUrl, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(15000) }); }
-    catch { throw Error('Webhookの送信先チャンネルを確認できませんでした。'); }
-    if (!response.ok) throw Error('Webhookの送信先チャンネルを確認できませんでした。');
-    return (await response.json()).channel_id;
+    catch { throw transientError('Webhookの送信先チャンネルを確認できませんでした（Discordに接続できません）。'); }
+    if (!response.ok) {
+      const message = `Webhookの送信先チャンネルを確認できませんでした（${response.status}）。`;
+      throw transientStatus(response.status) ? transientError(message) : Error(message);
+    }
+    try { return (await response.json()).channel_id; }
+    catch { throw transientError('Webhookの送信先チャンネルを確認できませんでした（応答を読み取れません）。'); }
   }
   async function courses() {
     let { [NOTIFY_STATE_KEY]: state = {} } = await storage.get(NOTIFY_STATE_KEY);
@@ -146,73 +164,96 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
   const ready = settings => validBotToken(settings.botToken) && validWebhook(settings.webhookUrl);
   // Run commands from human messages newer than lastId; returns the new state fields.
   async function handle(list, state) {
-    let lastId = state.lastId || '0', order = state.listOrder || [], handled = 0;
-    for (const m of [...list].sort((a, b) => newer(a.id, b.id) ? 1 : -1)) {
-      if (!newer(m.id, lastId)) continue;
-      lastId = m.id;
-      if (m.author?.bot || m.webhook_id) continue;
-      const command = parseCommand(m.content);
-      if (!command) continue;
-      handled++;
-      const current = normalizeSettings((await storage.get(NOTIFY_SETTINGS_KEY))[NOTIFY_SETTINGS_KEY]);
-      if (command.type === 'help') { await postWebhook(fetchFn, current.webhookUrl, { embeds: [HELP_EMBED] }, wait); continue; }
-      if (command.type === 'ignore') {
-        if (command.words.length) {
-          const key = w => w.normalize('NFKC').replace(/\s+/g, '').toLowerCase(), drop = new Set(command.words.map(key));
-          current.ignoredKeywords = command.remove ? current.ignoredKeywords.filter(w => !drop.has(key(w))) : parseKeywords([...current.ignoredKeywords, ...command.words]);
-          await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings(current) });
+    let lastId = state.lastId || '0', order = state.listOrder || [], handled = 0, done = lastId;
+    // A failure part-way (the network dropped) keeps the commands already answered, so they are not answered twice.
+    try {
+      for (const m of [...list].sort((a, b) => newer(a.id, b.id) ? 1 : -1)) {
+        if (!newer(m.id, lastId)) continue;
+        done = lastId;
+        lastId = m.id;
+        if (m.author?.bot || m.webhook_id) continue;
+        const command = parseCommand(m.content);
+        if (!command) continue;
+        handled++;
+        const current = normalizeSettings((await storage.get(NOTIFY_SETTINGS_KEY))[NOTIFY_SETTINGS_KEY]);
+        if (command.type === 'help') { await postWebhook(fetchFn, current.webhookUrl, { embeds: [HELP_EMBED] }, wait); continue; }
+        if (command.type === 'ignore') {
+          if (command.words.length) {
+            const key = w => w.normalize('NFKC').replace(/\s+/g, '').toLowerCase(), drop = new Set(command.words.map(key));
+            current.ignoredKeywords = command.remove ? current.ignoredKeywords.filter(w => !drop.has(key(w))) : parseKeywords([...current.ignoredKeywords, ...command.words]);
+            await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings(current) });
+          }
+          await postWebhook(fetchFn, current.webhookUrl, { content: ignoreMessage(current.ignoredKeywords, command) }, wait);
+          continue;
         }
-        await postWebhook(fetchFn, current.webhookUrl, { content: ignoreMessage(current.ignoredKeywords, command) }, wait);
-        continue;
-      }
-      if (command.type === 'days') {
-        if (command.days !== null) {
-          current.listDays = command.days;
-          await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings(current) });
+        if (command.type === 'days') {
+          if (command.days !== null) {
+            current.listDays = command.days;
+            await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings(current) });
+          }
+          await postWebhook(fetchFn, current.webhookUrl, { content: daysMessage(current.listDays, command) }, wait);
+          continue;
         }
-        await postWebhook(fetchFn, current.webhookUrl, { content: daysMessage(current.listDays, command) }, wait);
-        continue;
+        if (command.type === 'pending') {
+          const result = await notifier.list();
+          if (!result.ok) await postWebhook(fetchFn, current.webhookUrl, { content: '⚠️ ' + (result.error || '課題を確認できませんでした。') }, wait);
+          continue;
+        }
+        const all = await courses();
+        let note = '';
+        if (command.type !== 'courses') {
+          const known = order.length ? order : activeCourses(all).map(c => c.id);
+          const result = applyCourseCommand(command, known, current.excludedCourses);
+          await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings({ ...current, excludedCourses: result.excludedCourses }) });
+          current.excludedCourses = result.excludedCourses;
+          const names = result.changed.map(id => titleOf(all.find(c => c.id === id)?.name || id));
+          note = names.length ? `${command.type === 'exclude' ? '🔕 通知しないにしました' : '✅ 通知するにしました'}：${names.join('、')}` : '変更はありませんでした。';
+          if (result.invalid.length) note += `\n⚠️ 一覧にない番号：${result.invalid.join('、')}`;
+        }
+        order = activeCourses(all).map(c => c.id);
+        await postWebhook(fetchFn, current.webhookUrl, { embeds: [courseListEmbed(all, current.excludedCourses, note)] }, wait);
       }
-      if (command.type === 'pending') {
-        const result = await notifier.list();
-        if (!result.ok) await postWebhook(fetchFn, current.webhookUrl, { content: '⚠️ ' + (result.error || '課題を確認できませんでした。') }, wait);
-        continue;
-      }
-      const all = await courses();
-      let note = '';
-      if (command.type !== 'courses') {
-        const known = order.length ? order : activeCourses(all).map(c => c.id);
-        const result = applyCourseCommand(command, known, current.excludedCourses);
-        await storage.set({ [NOTIFY_SETTINGS_KEY]: normalizeSettings({ ...current, excludedCourses: result.excludedCourses }) });
-        current.excludedCourses = result.excludedCourses;
-        const names = result.changed.map(id => titleOf(all.find(c => c.id === id)?.name || id));
-        note = names.length ? `${command.type === 'exclude' ? '🔕 通知しないにしました' : '✅ 通知するにしました'}：${names.join('、')}` : '変更はありませんでした。';
-        if (result.invalid.length) note += `\n⚠️ 一覧にない番号：${result.invalid.join('、')}`;
-      }
-      order = activeCourses(all).map(c => c.id);
-      await postWebhook(fetchFn, current.webhookUrl, { embeds: [courseListEmbed(all, current.excludedCourses, note)] }, wait);
-    }
+    } catch (error) { throw Object.assign(error, { progress: { lastId: done, listOrder: order } }); }
     return { lastId, listOrder: order, handled };
   }
   // A failure is posted to the channel once, so it is visible without opening the extension.
-  async function fail(settings, state, message) {
-    const patch = { error: message, lastPoll: Date.now() };
+  // A temporary one (see TRANSIENT_REPORT_MS) is only shown on the options page unless it keeps happening.
+  async function fail(settings, state, error, extra = {}) {
+    // Only moves forward from a position the poll already knows, so old messages are never replayed.
+    const p = error?.progress;
+    if (p && state.lastId && newer(p.lastId, state.lastId)) state = { ...state, lastId: p.lastId, listOrder: p.listOrder };
+    const message = error?.message || String(error), time = now();
+    const patch = { ...extra, error: message, lastPoll: time };
+    let content = `⚠️ Discordからの操作を受け付けられません：${message}`;
+    if (error?.transient) {
+      patch.transientSince = state.transientSince || time;
+      if (time - patch.transientSince < TRANSIENT_REPORT_MS) { await storage.set({ [COMMAND_STATE_KEY]: { ...state, ...patch } }); return { ok: false, error: message, transient: true }; }
+      content += `\n（${Math.round(TRANSIENT_REPORT_MS / 60000)}分以上続いています）`;
+    } else patch.transientSince = 0;
     if (state.reportedError !== message) {
-      try { await postWebhook(fetchFn, settings.webhookUrl, { content: `⚠️ Discordからの操作を受け付けられません：${message}` }, wait); patch.reportedError = message; } catch {}
+      try { await postWebhook(fetchFn, settings.webhookUrl, { content }, wait); patch.reportedError = message; } catch {}
     }
     await storage.set({ [COMMAND_STATE_KEY]: { ...state, ...patch } });
     return { ok: false, error: message };
   }
+  // A problem that was posted to the channel and has gone away gets one short all-clear.
+  async function recovered(settings, state) {
+    if (!state.reportedError) return;
+    try { await postWebhook(fetchFn, settings.webhookUrl, { content: '✅ Discordからの操作をまた受け付けられるようになりました。' }, wait); } catch {}
+  }
   async function poll() {
     const { settings, state } = await load();
     if (!ready(settings)) return { ok: false, skipped: true };
-    if (!await hasAccess()) return fail(settings, state, ACCESS_ERROR);
+    // Offline (asleep, no Wi-Fi): nothing can be read, and trying would only produce errors.
+    if (!isOnline()) return { ok: false, skipped: true, offline: true };
+    if (!await hasAccess()) return fail(settings, state, Error(ACCESS_ERROR));
     try {
       const channelId = await channelFor(settings, state);
       const fresh = state.channelId !== channelId || !state.lastId;
       const messages = await discord(`/channels/${channelId}/messages?limit=50${fresh ? '' : `&after=${state.lastId}`}`, settings.botToken);
       const list = Array.isArray(messages) ? messages : [];
-      const base = { ...state, channelId, webhookUrl: settings.webhookUrl, error: '', reportedError: '', lastPoll: Date.now() };
+      await recovered(settings, state);
+      const base = { ...state, channelId, webhookUrl: settings.webhookUrl, error: '', reportedError: '', transientSince: 0, catchUp: false, lastPoll: now() };
       if (fresh) { // Start from now: never act on old messages.
         let lastId = '0'; for (const m of list) if (newer(m.id, lastId)) lastId = m.id;
         await storage.set({ [COMMAND_STATE_KEY]: { ...base, lastId } });
@@ -221,7 +262,7 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
       const result = await handle(list, state);
       await storage.set({ [COMMAND_STATE_KEY]: { ...base, lastId: result.lastId, listOrder: result.listOrder } });
       return { ok: true, handled: result.handled };
-    } catch (error) { return fail(settings, state, error.message); }
+    } catch (error) { return fail(settings, state, error); }
   }
   // A MESSAGE_CREATE from the gateway: answer at once, without reading the channel through the API.
   async function receive(message) {
@@ -231,9 +272,16 @@ export function createDiscordCommands({ storage, fetch: fetchFn = (...args) => f
       const channelId = await channelFor(settings, state);
       if (message.channel_id !== channelId) return { ok: true, handled: 0 };
       const result = await handle([message], { ...state, lastId: state.lastId || '0' });
-      await storage.set({ [COMMAND_STATE_KEY]: { ...state, channelId, webhookUrl: settings.webhookUrl, lastId: result.lastId, listOrder: result.listOrder, lastReceive: Date.now(), error: '', reportedError: '' } });
+      await recovered(settings, state);
+      await storage.set({ [COMMAND_STATE_KEY]: { ...state, channelId, webhookUrl: settings.webhookUrl, lastId: result.lastId, listOrder: result.listOrder, lastReceive: now(), error: '', reportedError: '', transientSince: 0 } });
       return { ok: true, handled: result.handled };
-    } catch (error) { return fail(settings, state, error.message); }
+    // The message stays after lastId, so a catch-up read answers it even while the bot is online.
+    } catch (error) { return fail(settings, state, error, { catchUp: true }); }
   }
-  return { poll: () => serial(poll), receive: message => serial(() => receive(message)) };
+  // While the bot is online the channel is not read, except after a gateway message could not be answered.
+  async function catchUp() {
+    const { state } = await load();
+    return state.catchUp ? poll() : { ok: true, skipped: true };
+  }
+  return { poll: () => serial(poll), catchUp: () => serial(catchUp), receive: message => serial(() => receive(message)) };
 }

@@ -23,6 +23,13 @@ const HOUR = 3600e3, JST = 9 * HOUR;
 const API_PATH = 'ip_mods.php/plugin/score_summary_table/';
 
 export class LoginRequiredError extends Error {}
+// Errors that go away by themselves: no network (the computer just woke from sleep), a timeout, a server hiccup.
+export const transientError = message => Object.assign(Error(message), { transient: true });
+// No answer at all (offline, DNS not ready, timeout): worth a quick retry. A server that answers 5xx is left alone until
+// the next :00/:30, so WebClass under maintenance is not asked every 2 minutes.
+const networkError = message => Object.assign(transientError(message), { network: true });
+const serverHiccup = status => status === 429 || status >= 500;
+const httpError = (what, status) => (serverHiccup(status) ? transientError : Error)(`${what}の応答が異常です（${status}）。`);
 
 export function validWebhook(url) {
   return typeof url === 'string' && /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(url.trim());
@@ -134,10 +141,11 @@ async function getJSON(fetchFn, url) {
   let response;
   try {
     response = await fetchFn(url, { credentials: 'include', cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(20000) });
-  } catch (error) { throw Error('WebClassに接続できませんでした。'); }
+  } catch (error) { throw networkError('WebClassに接続できませんでした。'); }
   if (response.status === 401 || response.status === 403) throw new LoginRequiredError('login');
-  if (!response.ok) throw Error(`WebClassの応答が異常です（${response.status}）。`);
-  const text = await response.text();
+  if (!response.ok) throw httpError('WebClass', response.status);
+  let text;
+  try { text = await response.text(); } catch { throw networkError('WebClassに接続できませんでした（受信の途中で切れました）。'); }
   try { return JSON.parse(text); }
   catch { throw new LoginRequiredError('login'); } // An expired session answers with the HTML login page.
 }
@@ -145,10 +153,10 @@ async function getJSON(fetchFn, url) {
 async function getText(fetchFn, url) {
   let response;
   try { response = await fetchFn(url, { credentials: 'include', cache: 'no-store', redirect: 'follow', signal: AbortSignal.timeout(20000) }); }
-  catch { throw Error('WebClassに接続できませんでした。'); }
+  catch { throw networkError('WebClassに接続できませんでした。'); }
   if (response.status === 401 || response.status === 403) throw new LoginRequiredError('login');
-  if (!response.ok) throw Error(`WebClassの応答が異常です（${response.status}）。`);
-  return response.text();
+  if (!response.ok) throw httpError('WebClass', response.status);
+  try { return await response.text(); } catch { throw networkError('WebClassに接続できませんでした（受信の途中で切れました）。'); }
 }
 // Kinds come from the course page; submitted reports from マイレポート (rows link to …/contents/<id>/).
 export function parseCoursePage(html) {
@@ -502,24 +510,49 @@ export function buildEmbeds(events, { site, now }) {
 
 export async function postWebhook(fetchFn, url, body, wait = ms => new Promise(r => setTimeout(r, ms))) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const response = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', referrerPolicy: 'no-referrer',
-      body: JSON.stringify({ username: 'WebClass課題通知', allowed_mentions: { parse: [] }, ...body }), signal: AbortSignal.timeout(15000) });
+    let response;
+    try {
+      response = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', referrerPolicy: 'no-referrer',
+        body: JSON.stringify({ username: 'WebClass課題通知', allowed_mentions: { parse: [] }, ...body }), signal: AbortSignal.timeout(15000) });
+    } catch (error) { throw networkError(`Discordに送信できませんでした（${error?.name || '接続エラー'}）。通信が戻ると次の確認で送り直します。`); }
     if (response.status === 429) {
       let retry = 2; try { retry = Number((await response.json()).retry_after) || 2; } catch {}
       await wait(Math.min(retry, 30) * 1000); continue;
     }
     if (response.status === 401 || response.status === 404) throw Error('Webhook URLが無効です。Discordで作り直したURLを設定してください。');
-    if (!response.ok) throw Error(`Discordへの送信に失敗しました（${response.status}）。`);
+    if (!response.ok) throw (serverHiccup(response.status) ? transientError : Error)(`Discordへの送信に失敗しました（${response.status}）。`);
     return;
   }
-  throw Error('Discordの送信制限にかかりました。しばらくしてから再試行します。');
+  throw transientError('Discordの送信制限にかかりました。しばらくしてから再試行します。');
+}
+
+// Discord accepts at most 10 embeds and 6000 characters of embed text in one message; more is rejected with 400,
+// and the same batch would then fail at every check. Split by both.
+export const EMBED_TOTAL_LIMIT = 5800;
+export function embedSize(e) {
+  return [e?.title, e?.description, e?.footer?.text, e?.author?.name, ...(e?.fields || []).flatMap(f => [f?.name, f?.value])]
+    .reduce((n, t) => n + String(t ?? '').length, 0);
+}
+export function embedBatches(embeds, { max = 10, limit = EMBED_TOTAL_LIMIT } = {}) {
+  const batches = [];
+  let batch = [], size = 0;
+  for (const e of embeds) {
+    const n = embedSize(e);
+    if (batch.length && (batch.length >= max || size + n > limit)) { batches.push(batch); batch = []; size = 0; }
+    batch.push(e); size += n;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
 }
 
 // A failed automatic re-login (for example when the identity provider wants a password) is retried after this.
 export const RELOGIN_RETRY_MS = 6 * 60 * 60e3;
 
 // relogin(site) restores the WebClass session if it can (the browser's single sign-on) and resolves true when it tried.
-export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) => fetch(...args), getSite, hasAccess = async () => true, relogin, now = Date.now, wait }) {
+// A check that failed only because the network was not reachable answers retrySoon: true, so the service worker tries again in a
+// few minutes instead of waiting for the next :00/:30 (after sleep the first check usually runs before Wi-Fi is back).
+export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) => fetch(...args), getSite, hasAccess = async () => true, relogin, now = Date.now, wait,
+  isOnline = () => globalThis.navigator?.onLine !== false }) {
   let latest, checking, queue = Promise.resolve();
   const serial = fn => { const job = queue.then(fn); queue = job.catch(() => {}); return job; };
   const load = async () => {
@@ -528,13 +561,15 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
   };
   const send = async (url, embeds, content) => {
     if (content) await postWebhook(fetchFn, url, { content }, wait);
-    for (let i = 0; i < embeds.length; i += 10) await postWebhook(fetchFn, url, { embeds: embeds.slice(i, i + 10) }, wait);
+    for (const batch of embedBatches(embeds)) await postWebhook(fetchFn, url, { embeds: batch }, wait);
   };
   async function check() {
     const { settings, state } = await load(), time = now();
     const status = (patch, next = state) => storage.set({ [NOTIFY_STATE_KEY]: { ...next, lastCheck: time, ...patch } }).then(() => ({ ...patch, lastCheck: time }));
     if (!validWebhook(settings.webhookUrl)) return status({ ok: false, error: 'Webhook URLが未設定です。' });
     if (!settings.publish && !settings.remind) return status({ ok: true, skipped: true, error: '' });
+    const retry = promise => promise.then(result => ({ ...result, retrySoon: true }));
+    if (!isOnline()) return retry(status({ ok: false, error: 'オフラインのため確認できませんでした。通信が戻りしだい確認します。' }));
     const site = await getSite();
     if (!await hasAccess(site)) {
       const error = 'WebClassへのアクセスが許可されていません。WebClassを開いてサイトへのアクセスを許可してください。';
@@ -558,7 +593,7 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
       latest = { assignments, site, time };
     }
     catch (error) {
-      if (!(error instanceof LoginRequiredError)) return status({ ok: false, error: error.message });
+      if (!(error instanceof LoginRequiredError)) { const r = status({ ok: false, error: error.message }); return error.network ? retry(r) : r; }
       const failed = { ...state, reloginAt };
       if (!state.loginNotified) {
         try { await send(settings.webhookUrl, [], '⚠️ WebClassのログインが切れているため課題を確認できません。ChromeでWebClassを一度開いてログインしてください。'); }
@@ -568,7 +603,7 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
     }
     const { events, state: next } = planNotifications(assignments, state, settings, time);
     try { await send(settings.webhookUrl, buildEmbeds(events, { site, now: time })); }
-    catch (error) { return status({ ok: false, error: error.message }, { ...state, loginNotified: false }); }
+    catch (error) { const r = status({ ok: false, error: error.message }, { ...state, loginNotified: false }); return error.network ? retry(r) : r; }
     const pending = pendingAssignments(assignments, settings, time).length;
     return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time, settings) }, { ...next, loginNotified: false, accessNotified: false, reloginAt: undefined });
   }

@@ -128,7 +128,7 @@ api.storage.local.get([NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, 'discordGatewaySta
 api.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes[NOTIFY_STATE_KEY]) renderState(changes[NOTIFY_STATE_KEY].newValue);
-  if (changes[NOTIFY_SETTINGS_KEY]) { current = normalizeSettings(changes[NOTIFY_SETTINGS_KEY].newValue); $('notify-list-days').value = String(current.listDays); $('notify-ignored').value = current.ignoredKeywords.join(', '); }
+  if (changes[NOTIFY_SETTINGS_KEY]) { current = normalizeSettings(changes[NOTIFY_SETTINGS_KEY].newValue); $('notify-list-days').value = String(current.listDays); $('notify-ignored').value = current.ignoredKeywords.join(', '); renderCourses(); renderDiscord(); }
   if (changes.discordGatewayStatus) { gatewayStatus = changes.discordGatewayStatus.newValue; renderDiscord(); }
   if (changes.discordCommandState) { commandState = changes.discordCommandState.newValue; renderDiscord(); }
 });

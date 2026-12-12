@@ -87,3 +87,18 @@ test('quiet login: no window open uses a minimized window and gives up after the
   assert.equal(await openLoginQuietly('https://webclass.example.ac.jp/webclass/', { timeoutMs: 20 }), false);
   assert.deepEqual(removed, [9]);
 });
+
+test('a check that failed because the network was not back yet is tried again in 2 minutes', async () => {
+  await import('../background.js');
+  store.notifySettings = { webhookUrl: 'https://discord.com/api/webhooks/123/abc-DEF_1' };
+  const contains = chrome.permissions.contains, realFetch = globalThis.fetch;
+  chrome.permissions.contains = async () => true;
+  globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  try {
+    delete alarms['webclass-assignment-check-soon'];
+    for (const fn of chrome.alarms.onAlarm.list) fn({ name: 'webclass-assignment-check-soon' });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(alarms['webclass-assignment-check-soon']?.delayInMinutes, 2);
+    assert.match(store.assignmentNotifyState.error, /WebClassに接続できませんでした/);
+  } finally { chrome.permissions.contains = contains; globalThis.fetch = realFetch; delete store.notifySettings; }
+});

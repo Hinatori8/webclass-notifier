@@ -60,6 +60,11 @@ export async function openLoginQuietly(site, { timeoutMs = 25e3 } = {}) {
 
 // A one-off check soon after install, update or Chrome starting, without moving the regular check off the :00/:30 grid.
 export const NOTIFY_SOON_ALARM = NOTIFY_ALARM + '-soon';
+// A check that failed only because the network was not back yet (just after sleep) is tried again this soon.
+export const NOTIFY_RETRY_MINUTES = 2;
+const checkNow = () => notifier.check().then(result => {
+  if (result?.retrySoon) return chrome.alarms.create(NOTIFY_SOON_ALARM, { delayInMinutes: NOTIFY_RETRY_MINUTES });
+}).catch(() => {});
 
 // The regular check fires on :00 and :30. Chrome lets a repeating alarm drift (for example after the computer slept),
 // so an alarm that is off the grid is set back on it.
@@ -85,10 +90,10 @@ Promise.resolve().then(ensureAlarms).catch(() => {});
 Promise.resolve().then(() => gateway.ensure()).catch(() => {});
 
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === NOTIFY_ALARM || alarm.name === NOTIFY_SOON_ALARM) notifier.check().catch(() => {});
+  if (alarm.name === NOTIFY_ALARM || alarm.name === NOTIFY_SOON_ALARM) checkNow();
   if (alarm.name === NOTIFY_ALARM) ensureNotifyAlarm().catch(() => {});
   if (alarm.name === UPDATE_ALARM) updates.check().catch(() => {});
-  if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); if (!gateway.online) discordCommands.poll().catch(() => {}); }
+  if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); (gateway.online ? discordCommands.catchUp() : discordCommands.poll()).catch(() => {}); }
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) gateway.ensure().catch(() => {});

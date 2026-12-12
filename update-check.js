@@ -32,7 +32,7 @@ export function createUpdateChecker({ storage, fetch: fetchFn = (...args) => fet
   async function check() {
     let latest;
     try {
-      const response = await fetchFn(LATEST_MANIFEST_URL, { cache: 'no-store', credentials: 'omit' });
+      const response = await fetchFn(LATEST_MANIFEST_URL, { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(15000) });
       if (!response.ok) return { ok: false };
       latest = (await response.json())?.version;
     } catch { return { ok: false }; }

@@ -207,6 +207,147 @@ import { forbiddenMessage } from '../discord-commands.js';
 test('a 403 says which permission is missing', () => {
   assert.match(forbiddenMessage({ code: 50001, message: 'Missing Access' }), /チャンネルを見る/);
   assert.match(forbiddenMessage({ code: 50013 }), /メッセージ履歴を読む/);
-  assert.match(forbiddenMessage({ code: 40333, message: 'internal network error' }), /コード40333：internal network error/);
+  assert.match(forbiddenMessage({ code: 40333, message: 'internal network error' }), /一時的な通信エラー.*コード40333/);
+  assert.doesNotMatch(forbiddenMessage({ code: 40333 }), /権限/);
+  assert.match(forbiddenMessage({ code: 12345, message: 'something' }), /コード12345：something/);
   assert.match(forbiddenMessage(), /断られました。/);
+});
+
+import { TRANSIENT_REPORT_MS } from '../discord-commands.js';
+
+// The computer woke from sleep: the network is not back yet, or Discord answers 40333 for a moment.
+function flaky(s, fail) {
+  const real = s.fetch;
+  return async (url, options = {}) => (url.startsWith('https://discord.com/api/v10/') && fail.now ? fail.now() : real(url, options));
+}
+
+test('a timeout after sleep is not posted unless it lasts 10 minutes, and is posted once then', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  let clock = 1e12;
+  const fail = { now: () => { throw Object.assign(Error('timed out'), { name: 'TimeoutError' }); } };
+  const commands = createDiscordCommands({ storage: s.storage, fetch: flaky(s, fail), notifier: s.notifier, wait: async () => {}, now: () => clock });
+  const first = await commands.poll();
+  assert.equal(first.ok, false);
+  assert.equal(first.transient, true);
+  assert.equal(s.posts.length, 0, 'not posted at once');
+  assert.match(s.values[COMMAND_STATE_KEY].error, /TimeoutError/, 'still shown on the options page');
+  clock += TRANSIENT_REPORT_MS - 1000;
+  await commands.poll();
+  assert.equal(s.posts.length, 0);
+  clock += 2000;
+  await commands.poll();
+  await commands.poll();
+  assert.equal(s.posts.length, 1, 'posted once after 10 minutes');
+  assert.match(s.posts[0].content, /10分以上続いています/);
+  fail.now = null;
+  await commands.poll();
+  await commands.poll();
+  assert.equal(s.posts.length, 2, 'one all-clear once it works again');
+  assert.match(s.posts[1].content, /また受け付けられる/);
+});
+
+test('40333 from Discord is temporary and clears itself once reading works again', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  let clock = 1e12;
+  const fail = { now: async () => ({ ok: false, status: 403, json: async () => ({ code: 40333, message: 'internal network error' }) }) };
+  const commands = createDiscordCommands({ storage: s.storage, fetch: flaky(s, fail), notifier: s.notifier, wait: async () => {}, now: () => clock });
+  assert.equal((await commands.poll()).transient, true);
+  assert.equal(s.posts.length, 0);
+  fail.now = null; clock += 60000;
+  assert.equal((await commands.poll()).ok, true);
+  assert.equal(s.values[COMMAND_STATE_KEY].error, '');
+  assert.equal(s.values[COMMAND_STATE_KEY].transientSince, 0);
+  // A new short outage starts counting from zero again.
+  fail.now = async () => ({ ok: false, status: 503, json: async () => ({}) }); clock += TRANSIENT_REPORT_MS * 3;
+  await commands.poll();
+  assert.equal(s.posts.length, 0);
+});
+
+test('while offline nothing is requested and nothing is posted', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  const commands = createDiscordCommands({ storage: s.storage, fetch: s.fetch, notifier: s.notifier, wait: async () => {}, isOnline: () => false });
+  const result = await commands.poll();
+  assert.equal(result.offline, true);
+  assert.equal(s.requests.length, 0);
+  assert.equal(s.posts.length, 0);
+});
+
+test('a real permission problem (50001) is still posted at once', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  const fail = { now: async () => ({ ok: false, status: 403, json: async () => ({ code: 50001, message: 'Missing Access' }) }) };
+  const commands = createDiscordCommands({ storage: s.storage, fetch: flaky(s, fail), notifier: s.notifier, wait: async () => {} });
+  await commands.poll();
+  assert.equal(s.posts.length, 1);
+  assert.match(s.posts[0].content, /50001/);
+});
+
+test('a reply that cannot be sent because the network dropped is not reported at once', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '99' };
+  let clock = 1e12;
+  const fetch = async (url, options = {}) => { if (url === HOOK && options.method === 'POST') throw new TypeError('Failed to fetch'); return s.fetch(url, options); };
+  const commands = createDiscordCommands({ storage: s.storage, fetch, notifier: s.notifier, wait: async () => {}, now: () => clock });
+  const result = await commands.poll();
+  assert.equal(result.transient, true);
+  assert.equal(s.values[COMMAND_STATE_KEY].lastId, '99', 'the command is answered again once the network is back');
+});
+
+test('when the network drops part-way, commands already answered are not answered again', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  s.push({ id: '101', content: '!help', author: { bot: false } });
+  s.push({ id: '102', content: '!help', author: { bot: false } });
+  let posts = 0;
+  const fetch = async (url, options = {}) => {
+    if (url === HOOK && options.method === 'POST' && ++posts === 2) throw new TypeError('Failed to fetch');
+    return s.fetch(url, options);
+  };
+  const commands = createDiscordCommands({ storage: s.storage, fetch, notifier: s.notifier, wait: async () => {} });
+  assert.equal((await commands.poll()).transient, true);
+  assert.equal(s.posts.length, 1);
+  assert.equal(s.values[COMMAND_STATE_KEY].lastId, '101', 'the first !help is done');
+  await commands.poll();
+  assert.equal(s.posts.length, 2, 'only the second !help is answered now');
+});
+
+test('a failed gateway message before the first poll does not make old messages replayable', async () => {
+  const s = setup();
+  const fetch = async (url, options = {}) => { if (url === HOOK && options.method === 'POST') throw new TypeError('Failed to fetch'); return s.fetch(url, options); };
+  const commands = createDiscordCommands({ storage: s.storage, fetch, notifier: s.notifier, wait: async () => {} });
+  await commands.receive({ id: '200', channel_id: 'chan', content: '!help', author: { bot: false } });
+  assert.equal(s.values[COMMAND_STATE_KEY].lastId, undefined);
+});
+
+test('a connection cut while reading Discord\'s answer is temporary too', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  const fetch = async (url, options = {}) => url.startsWith('https://discord.com/api/v10/')
+    ? { ok: true, status: 200, json: async () => { throw new TypeError('network error'); } } : s.fetch(url, options);
+  const commands = createDiscordCommands({ storage: s.storage, fetch, notifier: s.notifier, wait: async () => {} });
+  assert.equal((await commands.poll()).transient, true);
+  assert.equal(s.posts.length, 0);
+});
+
+test('a gateway message that could not be answered is answered by a catch-up read, even while the bot is online', async () => {
+  const s = setup();
+  s.values[COMMAND_STATE_KEY] = { channelId: 'chan', webhookUrl: HOOK, lastId: '100' };
+  let down = true;
+  const fetch = async (url, options = {}) => { if (down && url === HOOK && options.method === 'POST') throw new TypeError('Failed to fetch'); return s.fetch(url, options); };
+  const commands = createDiscordCommands({ storage: s.storage, fetch, notifier: s.notifier, wait: async () => {} });
+  assert.equal((await commands.catchUp()).skipped, true, 'nothing to catch up: the channel is not read');
+  assert.equal(s.requests.length, 0);
+  const message = { id: '101', channel_id: 'chan', content: '!help', author: { bot: false } };
+  s.push(message);
+  assert.equal((await commands.receive(message)).transient, true);
+  assert.equal(s.values[COMMAND_STATE_KEY].catchUp, true);
+  down = false;
+  await commands.catchUp();
+  assert.equal(s.posts.length, 1, 'answered now');
+  assert.equal(s.values[COMMAND_STATE_KEY].catchUp, false);
+  await commands.catchUp();
+  assert.equal(s.posts.length, 1, 'and only once');
 });

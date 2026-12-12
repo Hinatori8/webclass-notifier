@@ -20,7 +20,7 @@ function harness({ token = TOKEN } = {}) {
     clearTimeout: id => { if (timeouts[id - 1]) timeouts[id - 1].on = false; }
   };
   let current = token;
-  const gateway = createDiscordGateway({ getToken: async () => current, onMessage: m => messages.push(m), onStatus: s => statuses.push(s), WebSocketImpl: FakeSocket, timers });
+  const gateway = createDiscordGateway({ probe: async () => true, getToken: async () => current, onMessage: m => messages.push(m), onStatus: s => statuses.push(s), WebSocketImpl: FakeSocket, timers });
   return { gateway, sockets, intervals, timeouts, messages, statuses, setToken: t => { current = t; } };
 }
 
@@ -57,8 +57,12 @@ test('reconnects after a drop or a missed heartbeat ACK, but not with a bad toke
   const ws = h.sockets[1];
   ws.receive({ op: 10, d: { heartbeat_interval: 41250 } });
   const beat = h.intervals.at(-1);
+  ws.receive({ op: 0, s: 1, t: 'READY', d: {} });
+  assert.equal(h.statuses.at(-1).online, true);
   beat.fn(); beat.fn(); // second tick without ACK
   assert.equal(ws.closedWith, 4000);
+  assert.deepEqual(h.statuses.at(-1), { online: false, error: '' }, 'no longer shown as online');
+  assert.equal(h.gateway.online, false);
   const bad = harness();
   await bad.gateway.ensure();
   bad.sockets[0].drop(4004);
@@ -89,7 +93,7 @@ test('default timers work where calling them as methods throws (Chrome: Illegal 
   const sockets = [];
   class FakeSocket { constructor() { this.readyState = 1; this.sent = []; sockets.push(this); } send(d) { this.sent.push(JSON.parse(d)); } close() { this.readyState = 3; } }
   try {
-    const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage: () => {}, WebSocketImpl: FakeSocket });
+    const gateway = createDiscordGateway({ probe: async () => true, getToken: async () => TOKEN, onMessage: () => {}, WebSocketImpl: FakeSocket });
     await gateway.ensure();
     assert.doesNotThrow(() => sockets[0].onmessage({ data: JSON.stringify({ op: 10, d: { heartbeat_interval: 41250 } }) }));
     assert.equal(sockets[0].sent.find(p => p.op === 2)?.d.presence.status, 'online', 'IDENTIFY is sent after HELLO');
@@ -108,7 +112,7 @@ test('a missing Message Content Intent is explained and retried after 10 minutes
   const sockets = [], statuses = [];
   class FakeSocket { constructor() { this.readyState = 1; sockets.push(this); } send() {} close() { this.readyState = 3; } }
   const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
-  const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage() {}, onStatus: s => statuses.push(s), WebSocketImpl: FakeSocket, timers, now: () => clock });
+  const gateway = createDiscordGateway({ probe: async () => true, getToken: async () => TOKEN, onMessage() {}, onStatus: s => statuses.push(s), WebSocketImpl: FakeSocket, timers, now: () => clock });
   await gateway.ensure();
   sockets[0].readyState = 3; sockets[0].onclose({ code: 4014 });
   assert.match(statuses.at(-1).error, /Message Content Intent/);
@@ -123,11 +127,58 @@ test('online only after READY, and not after the socket closes', async () => {
   const sockets = [];
   class FakeSocket { constructor() { this.readyState = 1; sockets.push(this); } send() {} close() { this.readyState = 3; } }
   const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
-  const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage() {}, WebSocketImpl: FakeSocket, timers });
+  const gateway = createDiscordGateway({ probe: async () => true, getToken: async () => TOKEN, onMessage() {}, WebSocketImpl: FakeSocket, timers });
   await gateway.ensure();
   assert.equal(gateway.online, false);
   sockets[0].onmessage({ data: JSON.stringify({ op: 0, s: 1, t: 'READY', d: {} }) });
   assert.equal(gateway.online, true);
   sockets[0].readyState = 3; sockets[0].onclose({ code: 1006 });
   assert.equal(gateway.online, false);
+});
+
+test('does not try to connect while offline, and connects once back online', async () => {
+  let online = false;
+  const sockets = [];
+  class FakeSocket { constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); } send() {} close() { this.readyState = 3; } }
+  const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
+  const gateway = createDiscordGateway({ probe: async () => true, getToken: async () => TOKEN, onMessage() {}, WebSocketImpl: FakeSocket, timers, isOnline: () => online });
+  assert.equal(await gateway.ensure(), false);
+  assert.equal(sockets.length, 0);
+  online = true;
+  assert.equal(await gateway.ensure(), true);
+  assert.equal(sockets.length, 1);
+});
+
+import { probeGateway, GATEWAY_PROBE_URL } from '../discord-gateway.js';
+test('just after sleep the gateway host is probed first, and no WebSocket is opened until it answers', async () => {
+  let reachable = false;
+  const sockets = [];
+  class FakeSocket { constructor() { this.readyState = 0; sockets.push(this); } send() {} close() { this.readyState = 3; } }
+  const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
+  const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage() {}, WebSocketImpl: FakeSocket, timers, probe: async () => reachable });
+  assert.equal(await gateway.ensure(), false);
+  assert.equal(await gateway.ensure(), false);
+  assert.equal(sockets.length, 0, 'no WebSocket while DNS is not ready');
+  reachable = true;
+  assert.equal(await gateway.ensure(), true);
+  assert.equal(sockets.length, 1);
+});
+
+test('the probe is a plain no-cors request and turns network errors into false', async () => {
+  const calls = [];
+  assert.equal(await probeGateway(async (url, o) => { calls.push([url, o.mode]); return { type: 'opaque' }; }), true);
+  assert.deepEqual(calls, [[GATEWAY_PROBE_URL, 'no-cors']]);
+  assert.equal(await probeGateway(async () => { throw new TypeError('Failed to fetch'); }), false);
+});
+
+import { PROBE_GIVE_UP } from '../discord-gateway.js';
+test('a probe that never succeeds does not keep the bot offline forever', async () => {
+  const sockets = [];
+  class FakeSocket { constructor() { this.readyState = 0; sockets.push(this); } send() {} close() { this.readyState = 3; } }
+  const timers = { setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
+  const gateway = createDiscordGateway({ getToken: async () => TOKEN, onMessage() {}, WebSocketImpl: FakeSocket, timers, probe: async () => false });
+  for (let i = 0; i < PROBE_GIVE_UP; i++) assert.equal(await gateway.ensure(), false);
+  assert.equal(sockets.length, 0);
+  assert.equal(await gateway.ensure(), true, 'after 5 minutes it connects without the probe');
+  assert.equal(sockets.length, 1);
 });

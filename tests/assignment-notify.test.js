@@ -505,3 +505,64 @@ test('checks are on the :00/:30 grid', async () => {
   assert.ok(onNotifySlot(at(12, 30)) && onNotifySlot(at(12, 30, 40)) && onNotifySlot(at(12, 29, 30)));
   assert.ok(!onNotifySlot(at(12, 17)) && !onNotifySlot(at(12, 32)));
 });
+
+test('just after sleep: no network means a quick retry, and nothing is posted to Discord', async () => {
+  const w = webclass(), storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  let down = true;
+  const fetch = async (url, options) => { if (down) throw new TypeError('Failed to fetch'); return w.fetch(url, options); };
+  const notifier = createAssignmentNotifier({ storage, fetch, getSite: async () => SITE, now: () => now, wait: async () => {} });
+  const failed = await notifier.check();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.retrySoon, true);
+  assert.match(failed.error, /WebClassに接続できませんでした/);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].retrySoon, undefined, 'the retry flag is not stored');
+  down = false;
+  const ok = await notifier.check();
+  assert.equal(ok.ok, true);
+  assert.equal(ok.retrySoon, undefined);
+});
+
+test('offline: nothing is requested and a retry is asked for', async () => {
+  const w = webclass(), storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const result = await createAssignmentNotifier({ storage, fetch: w.fetch, getSite: async () => SITE, now: () => now, isOnline: () => false }).check();
+  assert.equal(result.retrySoon, true);
+  assert.equal(w.calls.length, 0);
+});
+
+test('a Discord network failure is retried soon; WebClass under maintenance (503) and a broken webhook URL are not', async () => {
+  const w = webclass(), storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const busy = async (url, options) => url.startsWith(SITE) ? { ok: false, status: 503, text: async () => '' } : w.fetch(url, options);
+  const maintenance = await createAssignmentNotifier({ storage, fetch: busy, getSite: async () => SITE, now: () => now }).check();
+  assert.equal(maintenance.retrySoon, undefined, 'not asked again every 2 minutes');
+  assert.match(maintenance.error, /503/);
+  const s2 = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const noDiscord = async (url, options) => { if (url === HOOK) throw new TypeError('Failed to fetch'); return w.fetch(url, options); };
+  const r2 = await createAssignmentNotifier({ storage: s2, fetch: noDiscord, getSite: async () => SITE, now: () => now, wait: async () => {} }).check();
+  assert.equal(r2.retrySoon, true);
+  assert.match(r2.error, /Discordに送信できませんでした/);
+  assert.equal(s2.values[NOTIFY_STATE_KEY].initialized, undefined, 'nothing is marked as sent');
+  const s3 = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const gone = async (url, options) => url === HOOK ? { ok: false, status: 404, json: async () => ({}) } : w.fetch(url, options);
+  assert.equal((await createAssignmentNotifier({ storage: s3, fetch: gone, getSite: async () => SITE, now: () => now, wait: async () => {} }).check()).retrySoon, undefined);
+});
+
+import { embedBatches, embedSize, EMBED_TOTAL_LIMIT } from '../assignment-notify.js';
+test('embeds are sent in messages of at most 10 embeds and 6000 characters', () => {
+  const big = i => ({ title: 't' + i, description: 'x'.repeat(3900), fields: [{ name: '提出ファイル', value: 'y'.repeat(1000) }] });
+  const batches = embedBatches([big(1), big(2), big(3)]);
+  assert.equal(batches.length, 3, 'two long embeds never share a message');
+  for (const b of batches) assert.ok(b.reduce((n, e) => n + embedSize(e), 0) <= 6000);
+  const small = Array.from({ length: 25 }, (_, i) => ({ title: 'a' + i, description: 'b'.repeat(100) }));
+  assert.deepEqual(embedBatches(small).map(b => b.length), [10, 10, 5]);
+  const summary = buildEmbeds([{ kind: 'summary', assignments: Array.from({ length: 30 }, (_, i) => a(String(i), { name: 'x'.repeat(300) })) }], { site: SITE, now })[0];
+  assert.ok(embedSize(summary) <= EMBED_TOTAL_LIMIT, 'the longest single embed still fits one message');
+});
+
+test('a connection cut while reading WebClass\'s answer asks for a quick retry', async () => {
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const fetch = async () => ({ ok: true, status: 200, text: async () => { throw new TypeError('network error'); } });
+  const result = await createAssignmentNotifier({ storage, fetch, getSite: async () => SITE, now: () => now }).check();
+  assert.equal(result.retrySoon, true);
+  assert.match(result.error, /受信の途中で切れました/);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].loginNotified, undefined, 'not mistaken for an expired login');
+});
