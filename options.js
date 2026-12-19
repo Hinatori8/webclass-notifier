@@ -61,7 +61,9 @@ function renderCourses() {
 function renderState(state = {}) {
   if (Array.isArray(state.courses) && state.courses.length) { courses = state.courses; renderCourses(); }
   $('notify-last').textContent = !state.lastCheck ? 'まだ確認していません。'
-    : state.ok ? `最終確認：${time(state.lastCheck)}・未提出 ${state.pending ?? 0}件` : `最終確認：${time(state.lastCheck)}・${state.error || '確認できませんでした。'}`;
+    : state.ok ? `最終確認：${time(state.lastCheck)}・未提出 ${state.pending ?? 0}件` : `最終確認：${time(state.lastCheck)}・${state.error || '確認できませんでした。'}`
+    + (state.quietUntil > Date.now() ? `（小テストなど時間の短い課題が${time(state.quietUntil)}まで受付中のため、それまで確認を止めています）`
+      : state.deferredSince ? `（${time(state.deferredSince)}からWebClassを使用中のため、確認を後回しにしています）` : '');
 }
 function renderDiscord() {
   if (!current.botToken) { $('notify-discord').textContent = 'Botトークン未設定（Discordからの操作はオフ）'; $('notify-discord-access').hidden = true; return; }

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseJST, formatJST, remainingText, academicYear, normalizeSettings, validWebhook, planNotifications, collectAssignments,
-  createAssignmentNotifier, LoginRequiredError, RELOGIN_RETRY_MS, NOTIFY_STATE_KEY, NOTIFY_SETTINGS_KEY, buildEmbeds } from '../assignment-notify.js';
+  createAssignmentNotifier, LoginRequiredError, RELOGIN_RETRY_MS, NOTIFY_STATE_KEY, NOTIFY_SETTINGS_KEY, buildEmbeds,
+  ACTIVE_RETRY_MINUTES, MAX_DEFER_MS, REQUEST_GAP_MS, quietUntil, recentlyAnswered, QUIET_WINDOW_MS, RECENT_ANSWER_MS, applyObservedPage } from '../assignment-notify.js';
 
 const SITE = 'https://webclass.example.ac.jp/webclass/';
 const HOOK = 'https://discord.com/api/webhooks/123/abc-DEF_1';
@@ -565,4 +566,246 @@ test('a connection cut while reading WebClass\'s answer asks for a quick retry',
   assert.equal(result.retrySoon, true);
   assert.match(result.error, /受信の途中で切れました/);
   assert.equal(storage.values[NOTIFY_STATE_KEY].loginNotified, undefined, 'not mistaken for an expired login');
+});
+
+const coursePages = calls => calls.filter(c => c.url.includes('/course.php/'));
+const webclassCalls = calls => calls.filter(c => c.url.startsWith(SITE));
+const hookBodies = calls => calls.filter(c => c.url === HOOK).map(c => c.options.body);
+
+test('a WebClass tab that is open but not in use: no course is entered, and the last course status is used', async () => {
+  const w = webclass();
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  let use = 'none', tries = 0;
+  const make = fetch => createAssignmentNotifier({ storage, fetch, getSite: async () => SITE, now: () => now, wait: async () => {},
+    activity: async site => { assert.equal(site, SITE); return use; }, relogin: async () => { tries++; return true; } });
+
+  // No tab: the course pages are read and remembered. Every 問 of the report has been submitted.
+  w.reported.set(ID(1), [1, 2, 3]);
+  let result = await make(w.fetch).check();
+  assert.equal(result.ok, true); assert.equal(result.pending, 0);
+  assert.ok(coursePages(w.calls).length > 0);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].courseStatus[ID(1)].submitted, true);
+
+  // Tab open: only the score API is read, and the report still counts as submitted (not "answered = unknown").
+  use = 'open'; w.calls.length = 0;
+  result = await make(w.fetch).check();
+  assert.equal(result.ok, true); assert.equal(result.pending, 0);
+  assert.deepEqual(coursePages(w.calls), [], 'course.php is never requested while WebClass is open');
+  assert.equal(storage.values[NOTIFY_STATE_KEY].courseStatus[ID(1)].submitted, true, 'kept for later checks');
+  assert.equal(storage.values[NOTIFY_STATE_KEY].coursesSkipped, undefined, 'nothing needed reading: the report is known submitted');
+  w.reported.set(ID(1), [1]); delete storage.values[NOTIFY_STATE_KEY].courseStatus[ID(1)];
+  await make(w.fetch).check();
+  assert.equal(storage.values[NOTIFY_STATE_KEY].coursesSkipped, true, 'an unknown report was left unread');
+  w.reported.set(ID(1), [1, 2, 3]); use = 'none';
+  await make(w.fetch).check();
+  assert.equal(storage.values[NOTIFY_STATE_KEY].coursesSkipped, undefined);
+  use = 'open';
+
+  // A tab left open has lost the same session when the API answers with the login page: signing in again is fine.
+  const bad = webclass({ login: true });
+  await make(bad.fetch).check();
+  assert.equal(tries, 1);
+  // In use (only the settings button checks then): no single sign-on, and the re-login wait is not used up.
+  use = 'active'; tries = 0; delete storage.values[NOTIFY_STATE_KEY].reloginAt;
+  result = await make(bad.fetch).check({ manual: true });
+  assert.equal(result.ok, false); assert.equal(tries, 0);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].reloginAt, undefined);
+  use = 'open';
+
+  // If the tabs cannot be checked, assume a tab is open.
+  const unknown = createAssignmentNotifier({ storage: memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } }), fetch: w.fetch, getSite: async () => SITE, now: () => now, wait: async () => {},
+    activity: async () => { throw Error('no tabs'); } });
+  w.calls.length = 0;
+  assert.equal((await unknown.check()).ok, true);
+  assert.deepEqual(coursePages(w.calls), []);
+});
+
+test('without a remembered status, an answered report is still treated as unsubmitted while courses cannot be entered', async () => {
+  const w = webclass();
+  const { assignments: list } = await collectAssignments({ fetch: w.fetch, site: SITE, now, canEnterCourse: async () => false });
+  const report = list.find(x => x.id === ID(1));
+  assert.deepEqual([report.submitted, report.statusUnknown], [false, true]);
+});
+
+test('WebClass in use: nothing is requested from WebClass, reminders come from the last check, and the wait is capped', async () => {
+  const w = webclass();
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  let use = 'none', clock = now;
+  const notifier = createAssignmentNotifier({ storage, fetch: w.fetch, getSite: async () => SITE, now: () => clock, wait: async () => {}, activity: async () => use });
+  assert.equal((await notifier.check()).ok, true);
+  const last = storage.values[NOTIFY_STATE_KEY].lastAssignments;
+  assert.equal(last.time, now);
+  assert.deepEqual(last.items.map(x => x.id), [ID(1)], 'only our own assignments are kept');
+
+  // In use: no request to WebClass at all; tried again in a few minutes.
+  use = 'active'; w.calls.length = 0;
+  let result = await notifier.check();
+  assert.deepEqual([result.ok, result.deferred, result.retryInMinutes], [false, true, ACTIVE_RETRY_MINUTES]);
+  assert.deepEqual(webclassCalls(w.calls), []);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].deferredSince, now);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].lastCheck, now, 'the last real check time is kept');
+
+  // The 24-hour reminder of the report (due 12/9 23:59) is sent from the last check, saying so.
+  clock = parseJST('2026-12-09 00:30:00');
+  storage.values[NOTIFY_STATE_KEY].deferredSince = clock - 60e3;
+  result = await notifier.check();
+  assert.equal(result.deferred, true);
+  const sent = hookBodies(w.calls);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /第1回レポート/); assert.match(sent[0], /確認時点の情報/);
+  assert.deepEqual(webclassCalls(w.calls), []);
+  // Not sent twice.
+  await notifier.check();
+  assert.equal(hookBodies(w.calls).length, 1);
+
+  // !list while in use answers from the last check.
+  const list = await notifier.list();
+  assert.equal(list.ok, true); assert.equal(list.asOf, now);
+  assert.match(hookBodies(w.calls).at(-1), /確認時点/);
+  assert.deepEqual(webclassCalls(w.calls), []);
+
+  // The button on the settings page checks now (still without entering courses, since a tab is open).
+  result = await notifier.check({ manual: true });
+  assert.equal(result.ok, true);
+  assert.ok(webclassCalls(w.calls).length > 0); assert.deepEqual(coursePages(w.calls), []);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].deferredSince, undefined);
+
+  // In use for longer than MAX_DEFER_MS: the score API is read once anyway.
+  w.calls.length = 0;
+  await notifier.check();
+  assert.deepEqual(webclassCalls(w.calls), []);
+  clock += MAX_DEFER_MS;
+  result = await notifier.check();
+  assert.equal(result.ok, true);
+  assert.ok(webclassCalls(w.calls).length > 0); assert.deepEqual(coursePages(w.calls), []);
+});
+
+test('courses are entered only when something there is unknown, and question counts are not read twice', async () => {
+  const w = webclass();
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const notifier = createAssignmentNotifier({ storage, fetch: w.fetch, getSite: async () => SITE, now: () => now, wait: async () => {} });
+  await notifier.check();
+  const results = calls => calls.filter(c => /\/results|question_results/.test(c.url));
+  assert.ok(results(w.calls).length > 0);
+  // The report is not submitted yet: the course is entered again, but the number of 問 is known.
+  w.calls.length = 0;
+  await notifier.check();
+  assert.ok(coursePages(w.calls).length > 0); assert.deepEqual(results(w.calls), []);
+  // Once every 問 is submitted, nothing in the course is unknown: it is not entered any more.
+  w.reported.set(ID(1), [1, 2, 3]);
+  await notifier.check();
+  assert.equal(storage.values[NOTIFY_STATE_KEY].courseStatus[ID(1)].submitted, true);
+  w.calls.length = 0;
+  const result = await notifier.check();
+  assert.equal(result.pending, 0);
+  assert.deepEqual(coursePages(w.calls), []);
+  // A new assignment in the course makes it worth entering again.
+  w.contents['26sbb000001'].push({ contents_id: ID(5), contents_name: '第2回レポート', start_date: '2026-12-05 00:00:00', end_date: '2026-12-20 23:59:59', scores: [{ answer_datetime: null }] });
+  w.calls.length = 0;
+  await notifier.check();
+  assert.ok(coursePages(w.calls).length > 0);
+});
+
+test('requests to WebClass are spaced out', async () => {
+  const w = webclass(), gaps = [];
+  await collectAssignments({ fetch: w.fetch, site: SITE, now, pause: async () => { gaps.push(w.calls.length); } });
+  assert.equal(gaps.length, webclassCalls(w.calls).length - 1, 'one pause between every two requests');
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } }), waits = [];
+  await createAssignmentNotifier({ storage, fetch: webclass().fetch, getSite: async () => SITE, now: () => now, wait: async ms => { waits.push(ms); } }).check();
+  assert.ok(waits.length > 0 && waits.every(ms => ms === REQUEST_GAP_MS));
+});
+
+test('a maintenance page is not an expired login: no single sign-on, no login warning', async () => {
+  let tries = 0;
+  const fetch = async url => url.startsWith('https://discord.com/') ? { ok: true, status: 204, json: async () => ({}) }
+    : { ok: true, status: 200, text: async () => '<html><body>ただいまシステムメンテナンス中です</body></html>' };
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  const result = await createAssignmentNotifier({ storage, fetch, getSite: async () => SITE, now: () => now, wait: async () => {}, relogin: async () => { tries++; return true; } }).check();
+  assert.equal(result.ok, false); assert.match(result.error, /メンテナンス/);
+  assert.equal(result.retrySoon, undefined, 'waits for the next :00/:30');
+  assert.equal(tries, 0); assert.equal(storage.values[NOTIFY_STATE_KEY].loginNotified, undefined);
+});
+
+test('a short assignment open now, or an answer just recorded, means WebClass may be in use on another device', () => {
+  const quiz = a('q', { start: now - 5 * 60e3, end: now + 10 * 60e3 }), long = a('l', { start: now - 864e5, end: now + 864e5 });
+  assert.equal(quietUntil([long, quiz], now), quiz.end);
+  assert.equal(quietUntil([long], now), null, 'a report open for days is not');
+  assert.equal(quietUntil([a('x', { start: now + 60e3, end: now + 20 * 60e3 })], now), null, 'not open yet');
+  assert.equal(quietUntil([a('x', { start: now - 60e3, end: now + 20 * 60e3, mine: false })], now), null, 'not ours');
+  assert.equal(quietUntil([a('x', { start: now - QUIET_WINDOW_MS - 1, end: now + 60e3 })], now), null);
+  assert.equal(recentlyAnswered([a('x', { answeredAt: now - 10 * 60e3 })], now), true);
+  assert.equal(recentlyAnswered([a('x', { answeredAt: now - RECENT_ANSWER_MS - 1 })], now), false);
+  assert.equal(recentlyAnswered([a('x', { answeredAt: null })], now), false);
+});
+
+test('while a test with a short window is open, WebClass is not contacted at all and the check resumes when it closes', async () => {
+  const w = webclass();
+  w.contents['26sbb000001'].push({ contents_id: ID(6), contents_name: '第1回小テスト', time_limit: '10', start_date: '2026-12-06 14:10:00', end_date: '2026-12-06 14:25:00', scores: [{ answer_datetime: null }] });
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  let clock = now;
+  const notifier = createAssignmentNotifier({ storage, fetch: w.fetch, getSite: async () => SITE, now: () => clock, wait: async () => {} });
+  await notifier.check();
+  assert.equal(storage.values[NOTIFY_STATE_KEY].lastAssignments.items.find(x => x.id === ID(6)).timeLimit, 10);
+  clock = parseJST('2026-12-06 14:15:00'); w.calls.length = 0;
+  const result = await notifier.check();
+  assert.equal(result.deferred, true); assert.match(result.error, /小テスト/);
+  assert.equal(result.retryInMinutes, 11, 'tried again just after the window closes');
+  assert.deepEqual(webclassCalls(w.calls), []);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].quietUntil, parseJST('2026-12-06 14:25:00'));
+  // The settings button still checks (without entering courses: the test is open).
+  w.calls.length = 0;
+  assert.equal((await notifier.check({ manual: true })).ok, true);
+  assert.deepEqual(coursePages(w.calls), []);
+  // After the window: back to normal.
+  clock = parseJST('2026-12-06 14:26:00'); w.calls.length = 0;
+  assert.equal((await notifier.check()).ok, true);
+  assert.ok(coursePages(w.calls).length > 0);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].quietUntil, undefined);
+});
+
+test('an answer recorded minutes ago (on any device) keeps the check out of the courses', async () => {
+  const w = webclass();
+  w.contents['26sbb000001'][0].scores[0].answer_datetime = '2026-12-06 13:30:00'; // 10 minutes before now
+  const { skipped, elsewhere } = await collectAssignments({ fetch: w.fetch, site: SITE, now });
+  assert.equal(elsewhere, true); assert.equal(skipped, true);
+  assert.deepEqual(coursePages(w.calls), []);
+});
+
+test('マイレポート and course pages the student opens update the report status without any request', () => {
+  const id = ID(1), other = ID(2), url = 'https://webclass.example.ac.jp/webclass/course.php/26sbb000001/my-reports?acs_=x';
+  const state = { courseStatus: { [id]: { kind: 'レポート', report: true, submitted: false, submittedQuestions: [1], questions: 2 } },
+    lastAssignments: { time: now, items: [a(id, { courseId: '26sbb000001', kind: 'レポート' }), a(other, { courseId: '26sbb000001' }), a('z', { courseId: 'elsewhere' })] } };
+  const row = (cid, q) => `<tr><td><a href="/webclass/course.php/26sbb000001/contents/${cid}/">課題</a></td><td>${q}</td><td>f${q}.pdf</td><td>2026-12-06 10:00:00</td></tr>`;
+  // Only 問1 of 2: still not submitted, but nothing changed either.
+  assert.equal(applyObservedPage(state, url, `<table>${row(id, 1)}</table>`).courseStatus[id].submitted, false);
+  const next = applyObservedPage(state, url, `<table>${row(id, 1)}${row(id, 2)}</table>`);
+  assert.equal(next.courseStatus[id].submitted, true);
+  assert.deepEqual(next.courseStatus[id].submittedQuestions, [1, 2]);
+  assert.equal(next.lastAssignments.items[0].submitted, true, 'reminders from the last check stop');
+  assert.equal(next.courseStatus[other], undefined, 'a content not known as a report and not listed is left alone');
+  // The course page says which contents are reports.
+  const course = applyObservedPage(state, 'https://webclass.example.ac.jp/webclass/course.php/26sbb000001/?acs_=x',
+    `<section data-contents-id="${other}"><div class="cl-contentsList_categoryLabel">テスト</div></section>`);
+  assert.deepEqual([course.courseStatus[other].kind, course.courseStatus[other].report], ['テスト', false]);
+  // Other pages, other courses and login pages change nothing.
+  assert.equal(applyObservedPage(state, 'https://webclass.example.ac.jp/webclass/course.php/26sbb000001/contents/x/', '<table></table>'), null);
+  assert.equal(applyObservedPage(state, 'https://webclass.example.ac.jp/webclass/course.php/unknown/my-reports', '<table></table>'), null);
+  assert.equal(applyObservedPage(state, url, '<html>ログイン</html>'), null);
+});
+
+test('a report submitted while WebClass is open: once マイレポート is seen, no reminder and no course entry', async () => {
+  const w = webclass();
+  const storage = memoryStorage({ [NOTIFY_SETTINGS_KEY]: { webhookUrl: HOOK } });
+  let use = 'none';
+  const notifier = createAssignmentNotifier({ storage, fetch: w.fetch, getSite: async () => SITE, now: () => now, wait: async () => {}, activity: async () => use });
+  await notifier.check();
+  assert.equal(storage.values[NOTIFY_STATE_KEY].courseStatus[ID(1)].submitted, false);
+  use = 'open';
+  const page = `<table>${[1, 2, 3].map(q => `<tr><td><a href="/webclass/course.php/26sbb000001/contents/${ID(1)}/">R</a></td><td>${q}</td><td>r.pdf</td><td>2026-12-06 13:00:00</td></tr>`).join('')}</table>`;
+  assert.equal(await notifier.observe(SITE + 'course.php/26sbb000001/my-reports?acs_=x', page), true);
+  w.calls.length = 0;
+  const result = await notifier.check();
+  assert.equal(result.pending, 0);
+  assert.deepEqual(coursePages(w.calls), []);
+  assert.equal(storage.values[NOTIFY_STATE_KEY].coursesSkipped, undefined);
 });

@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "WebClass 課題通知（β）",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "minimum_chrome_version": "116",
   "description": "WebClassの課題（公開・締め切り前・提出漏れ）をDiscordに通知する非公式の拡張機能です。",
-  "permissions": ["storage", "alarms", "background"],
+  "permissions": ["storage", "alarms", "background", "idle", "scripting"],
   "host_permissions": ["https://discord.com/api/*"],
   "optional_host_permissions": ["https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" },

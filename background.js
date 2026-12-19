@@ -2,7 +2,7 @@
 // Every 30 minutes, on :00 and :30: read the student's own assignment data from WebClass with the browser's session,
 // and post new assignments / deadline reminders to a Discord webhook.
 // Optional: with a bot token, commands such as !list / !off 3 work from the Discord channel.
-import { createAssignmentNotifier, NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, NOTIFY_SETTINGS_KEY, nextNotifySlot, onNotifySlot, normalizeSettings, validBotToken, siteOrigins } from './assignment-notify.js';
+import { createAssignmentNotifier, NOTIFY_ALARM, NOTIFY_INTERVAL_MINUTES, NOTIFY_SETTINGS_KEY, NOTIFY_STATE_KEY, nextNotifySlot, onNotifySlot, normalizeSettings, validBotToken, siteOrigins } from './assignment-notify.js';
 import { createDiscordCommands, parseCommand, COMMAND_ALARM, COMMAND_INTERVAL_MINUTES, DISCORD_API_ORIGINS } from './discord-commands.js';
 import { createDiscordGateway } from './discord-gateway.js';
 import { createUpdateChecker, UPDATE_ALARM, UPDATE_INTERVAL_MINUTES } from './update-check.js';
@@ -13,8 +13,33 @@ export const notifier = createAssignmentNotifier({
   storage: chrome.storage.local,
   getSite: async () => (await settings()).site,
   hasAccess: site => chrome.permissions.contains({ origins: siteOrigins(site) }),
-  relogin: site => openLoginQuietly(site)
+  relogin: site => openLoginQuietly(site),
+  activity: site => webclassActivity(site)
 });
+
+// How the student is using WebClass in this browser right now (see createAssignmentNotifier):
+// 'none' no WebClass tab, 'open' a tab that is not in use, 'active' answering or using it right now.
+// Matching tabs by URL needs only the site access the extension already has; idle needs the "idle" permission (no prompt).
+export const RECENT_USE_MS = 15 * 60e3;   // A WebClass tab looked at within this counts as in use.
+export const IDLE_SECONDS = 15 * 60;      // No keyboard or mouse input for this long: nobody is at the computer.
+export const ANSWER_PAGE_MS = 3 * 3600e3; // A test or report page looked at within this may still be answered.
+// Pages where a test, survey or report is being answered (WebClass opens them through do_contents.php and txtbk_*).
+export const ANSWER_PAGE = /do_contents\.php|txtbk|\/contents\/[0-9a-f]{32}/i;
+export async function webclassActivity(site, now = Date.now()) {
+  const tabs = await chrome.tabs.query({ url: siteOrigins(site) });
+  if (!tabs.length) return 'none';
+  const idle = await (async () => chrome.idle?.queryState?.(IDLE_SECONDS))().catch(() => 'active') ?? 'active';
+  const present = idle === 'active';
+  const focused = await chrome.windows.getLastFocused().catch(() => null);
+  const busy = tabs.some(tab => {
+    const front = !!(tab.active && focused?.focused && focused.id === tab.windowId);
+    const age = typeof tab.lastAccessed === 'number' ? now - tab.lastAccessed : null; // Chrome 121+
+    // An answer page counts unless it was left long ago (a forgotten tab must not stop the checks).
+    if (ANSWER_PAGE.test(tab.url || '') && (age === null || age < ANSWER_PAGE_MS || (front && present))) return true;
+    return present && (front || (age !== null && age < RECENT_USE_MS));
+  });
+  return busy ? 'active' : 'open';
+}
 export const discordCommands = createDiscordCommands({
   storage: chrome.storage.local, notifier,
   hasAccess: () => chrome.permissions.contains({ origins: DISCORD_API_ORIGINS })
@@ -63,6 +88,7 @@ export const NOTIFY_SOON_ALARM = NOTIFY_ALARM + '-soon';
 // A check that failed only because the network was not back yet (just after sleep) is tried again this soon.
 export const NOTIFY_RETRY_MINUTES = 2;
 const checkNow = () => notifier.check().then(result => {
+  if (result?.retryInMinutes) return chrome.alarms.create(NOTIFY_SOON_ALARM, { delayInMinutes: result.retryInMinutes });
   if (result?.retrySoon) return chrome.alarms.create(NOTIFY_SOON_ALARM, { delayInMinutes: NOTIFY_RETRY_MINUTES });
 }).catch(() => {});
 
@@ -95,8 +121,20 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === UPDATE_ALARM) updates.check().catch(() => {});
   if (alarm.name === COMMAND_ALARM) { gateway.ensure().catch(() => {}); (gateway.online ? discordCommands.catchUp() : discordCommands.poll()).catch(() => {}); }
 });
+// The last check left a course unread because WebClass was open (for example a report submitted meanwhile):
+// as soon as the last WebClass tab is closed, check again in a minute instead of waiting for the next :00/:30.
+export async function checkAfterWebClassClosed() {
+  const { [NOTIFY_STATE_KEY]: state = {} } = await chrome.storage.local.get(NOTIFY_STATE_KEY);
+  if (!state.coursesSkipped && !state.deferredSince) return false;
+  const site = (await settings()).site;
+  if (!await chrome.permissions.contains({ origins: siteOrigins(site) })) return false;
+  if (await webclassActivity(site) !== 'none') return false;
+  await chrome.alarms.create(NOTIFY_SOON_ALARM, { delayInMinutes: 1 });
+  return true;
+}
+chrome.tabs.onRemoved.addListener(() => { checkAfterWebClassClosed().catch(() => {}); });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) gateway.ensure().catch(() => {});
+  if (area === 'local' && changes[NOTIFY_SETTINGS_KEY]) { gateway.ensure().catch(() => {}); ensurePageScript().catch(() => {}); }
 });
 // Chrome was started again (for example after the computer restarted): check soon instead of waiting up to 30 minutes.
 chrome.runtime.onStartup.addListener(() => { ensureNotifyAlarm({ soon: true }).catch(() => {}); });
@@ -105,10 +143,40 @@ chrome.runtime.onInstalled.addListener(details => {
 });
 chrome.action.onClicked.addListener(() => { chrome.runtime.openOptionsPage().catch(() => {}); });
 
+// WebClass pages the student opens: webclass-page.js is registered for the WebClass site the settings name, and only there.
+export const PAGE_SCRIPT_ID = 'webclass-page';
+export async function ensurePageScript() {
+  const site = (await settings()).site;
+  const origins = siteOrigins(site);
+  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [PAGE_SCRIPT_ID] });
+  const allowed = await chrome.permissions.contains({ origins });
+  const matches = [new URL(site).origin + '/*'];
+  if (registered.length && allowed && JSON.stringify(registered[0].matches) === JSON.stringify(matches)) return true;
+  if (registered.length) await chrome.scripting.unregisterContentScripts({ ids: [PAGE_SCRIPT_ID] });
+  if (!allowed) return false;
+  await chrome.scripting.registerContentScripts([{ id: PAGE_SCRIPT_ID, matches, js: ['webclass-page.js'], runAt: 'document_idle', persistAcrossSessions: true }]);
+  return true;
+}
+Promise.resolve().then(ensurePageScript).catch(() => {});
+chrome.permissions.onAdded?.addListener(() => { ensurePageScript().catch(() => {}); });
+chrome.permissions.onRemoved?.addListener(() => { ensurePageScript().catch(() => {}); });
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.type !== 'webclass-page' || sender.id !== chrome.runtime.id || !sender.tab) return;
+  (async () => {
+    const site = (await settings()).site;
+    // Only from a tab of the WebClass site itself, and only about the page that tab shows.
+    if (new URL(String(sender.url || '')).origin !== new URL(site).origin || message.url !== sender.url) return false;
+    return notifier.observe(message.url, String(message.html || '').slice(0, 5e6));
+  })().then(reply, () => reply(false));
+  return true;
+});
+
 // Buttons on the options page.
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !String(sender.url || '').startsWith(chrome.runtime.getURL('options.html'))) return;
-  const run = { 'notify-check': () => notifier.check(), 'notify-test': () => notifier.sendTest(), 'notify-list': () => notifier.list() }[message?.type];
+  // The button is pressed on the settings page, not in WebClass: check now even if a WebClass tab was used recently
+  // (courses are still not entered while a WebClass tab is open).
+  const run = { 'notify-check': () => notifier.check({ manual: true }), 'notify-test': () => notifier.sendTest(), 'notify-list': () => notifier.list() }[message?.type];
   if (!run) return;
   run().then(reply, error => reply({ ok: false, error: error?.message || '確認できませんでした。' }));
   return true;

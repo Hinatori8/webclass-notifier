@@ -131,12 +131,17 @@ export function normalizeAssignment(course, item) {
     // so reports are re-checked against マイレポート in collectAssignments.
     submitted: scores.some(s => s && s.answer_datetime),
     answered: scores.some(s => s && s.answer_datetime),
+    // Latest answer time of ours: WebClass records it whenever the student opens or answers, on any device.
+    answeredAt: Math.max(...scores.map(s => parseJST(s?.answer_datetime) ?? -Infinity), -Infinity) > 0
+      ? Math.max(...scores.map(s => parseJST(s?.answer_datetime) ?? -Infinity)) : null,
+    timeLimit: Number(item.time_limit) || 0, // Minutes; tests such as 小テスト have one.
     kind: '',
     questions: null,        // Number of 問, when known.
     submittedQuestions: []  // 問 numbers listed in マイレポート.
   };
 }
 
+const MAINTENANCE = /メンテナンス|maintenance/i;
 async function getJSON(fetchFn, url) {
   let response;
   try {
@@ -147,7 +152,11 @@ async function getJSON(fetchFn, url) {
   let text;
   try { text = await response.text(); } catch { throw networkError('WebClassに接続できませんでした（受信の途中で切れました）。'); }
   try { return JSON.parse(text); }
-  catch { throw new LoginRequiredError('login'); } // An expired session answers with the HTML login page.
+  catch {
+    // A maintenance page is not an expired login: signing in again would not help, so wait for the next :00/:30.
+    if (MAINTENANCE.test(text)) throw transientError('WebClassがメンテナンス中のようです。次の確認で読み直します。');
+    throw new LoginRequiredError('login'); // An expired session answers with the HTML login page.
+  }
 }
 
 async function getText(fetchFn, url) {
@@ -208,7 +217,6 @@ export function parseQuestionCount(html) {
   const numbers = [...text.slice(at >= 0 ? at : 0).matchAll(/(?:^|\s)(\d{1,3})\.\s*\(/g)].map(m => Number(m[1]));
   return numbers.length ? Math.max(...numbers) : null;
 }
-const questionCache = new Map(), sizeCache = new Map();
 async function courseStatus(fetchFn, site, groupId) {
   const id = encodeURIComponent(groupId);
   const redirect = await getText(fetchFn, new URL(`course.php/${id}/login`, site).href);
@@ -218,60 +226,107 @@ async function courseStatus(fetchFn, site, groupId) {
     await getText(fetchFn, new URL(`course.php/${id}/my-reports?acs_=${acs}`, site).href)];
   // Read-only pages: the result history of an existing answer, never the start page.
   const questions = async contentsId => {
-    if (questionCache.has(contentsId)) return questionCache.get(contentsId);
     const results = await getText(fetchFn, new URL(`course.php/${id}/contents/${contentsId}/results?acs_=${acs}`, site).href);
     const link = results.match(/href=["']([^"']*question_results[^"']*)["']/i)?.[1]?.replace(/&amp;/g, '&');
     if (!link) return null;
-    const count = parseQuestionCount(await getText(fetchFn, new URL(link, site).href));
-    if (count) questionCache.set(contentsId, count);
-    return count;
+    return parseQuestionCount(await getText(fetchFn, new URL(link, site).href));
   };
   // Size of a submitted file from its マイレポート download link, without downloading it.
   const size = async href => {
     const url = new URL(href, site).href;
-    if (sizeCache.has(url)) return sizeCache.get(url);
     try {
       const response = await fetchFn(url, { method: 'HEAD', credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
       const length = response.ok ? Number(response.headers?.get?.('content-length')) : NaN;
-      const value = Number.isFinite(length) && length >= 0 ? length : null;
-      if (value !== null) sizeCache.set(url, value);
-      return value;
+      return Number.isFinite(length) && length >= 0 ? length : null;
     } catch { return null; }
   };
   return { kinds: parseCoursePage(page), reported: parseMyReports(reports), questions, size };
 }
 
-export async function collectAssignments({ fetch: fetchFn, site, now }) {
-  const base = new URL(API_PATH, site).href;
+// An assignment of ours open only for a short while (a 小テスト in class is open 15–20 minutes) is probably being answered
+// right now, on whatever device. Until the latest such window closes, WebClass is not contacted at all.
+export const QUIET_WINDOW_MS = 3 * 3600e3;
+export function quietUntil(assignments, now) {
+  let until = null;
+  for (const a of assignments || []) {
+    if (!a?.mine || !a.start || !a.end || a.start > now || a.end <= now || a.end - a.start > QUIET_WINDOW_MS) continue;
+    if (until === null || a.end > until) until = a.end;
+  }
+  return until;
+}
+// WebClass records an answer time when the student opens or answers anything, on any device.
+export const RECENT_ANSWER_MS = 30 * 60e3;
+export const recentlyAnswered = (assignments, now) => (assignments || []).some(a => a?.answeredAt && now - a.answeredAt < RECENT_ANSWER_MS && a.answeredAt <= now + 5 * 60e3);
+
+// What the course pages said about an assignment, kept so a check that must not open them can still use it.
+const rememberStatus = (a, report) => ({ kind: a.kind, report, submitted: a.submitted,
+  submittedQuestions: a.submittedQuestions, questions: a.questions, files: a.files, fileSizes: a.fileSizes });
+function restoreStatus(a, known) {
+  a.kind = known.kind || '';
+  if (!known.report) return; // Tests and surveys: the API's own answer time is reliable.
+  Object.assign(a, { submitted: !!known.submitted, submittedQuestions: known.submittedQuestions || [], questions: known.questions ?? null,
+    files: known.files || {}, fileSizes: known.fileSizes || {} });
+}
+
+// canEnterCourse() is asked right before a course is entered. Entering a course (course.php/<id>/login) gives the
+// browser's WebClass session a new course context, which logs the student out of a page they have open in a tab,
+// for example a test in progress. When it answers false, what the course pages said last time (known) is used instead.
+// pause() runs between two WebClass requests, so a check never sends a burst of requests.
+export async function collectAssignments({ fetch: rawFetch, site, now, canEnterCourse = async () => true, known = {}, pause = async () => {} }) {
+  let requests = 0;
+  const fetchFn = async (...args) => { if (requests++) await pause(); return rawFetch(...args); };
+  const base = new URL(API_PATH, site).href, remembered = {};
+  let skipped = false; // A course that needed reading was left alone because WebClass was open.
   const courses = await getJSON(fetchFn, base + 'courses');
   if (!Array.isArray(courses)) throw new LoginRequiredError('login');
-  const year = academicYear(now), assignments = [], seen = [];
+  const year = academicYear(now), assignments = [], seen = [], lists = [];
+  // First the score API for every course, then (only if needed and safe) the course pages.
   for (const course of courses) {
     if (!course?.group_id || Number(course.year) < year) continue;
     const items = await getJSON(fetchFn, base + 'contents?group_id=' + encodeURIComponent(course.group_id));
     seen.push({ id: String(course.group_id), name: String(course.group_name || course.group_id), year: Number(course.year), semester: Number(course.semester) || 0,
       lastActivity: lastActivity(Array.isArray(items) ? items : [], now) });
-    const list = (Array.isArray(items) ? items : []).filter(item => item?.contents_id).map(item => normalizeAssignment(course, item));
+    lists.push({ course, list: (Array.isArray(items) ? items : []).filter(item => item?.contents_id).map(item => normalizeAssignment(course, item)) });
+  }
+  // The student may be using WebClass on another device (a phone, another computer), which the browser's tabs do not show.
+  // WebClass also breaks a test there when the same account enters courses here, so courses are left alone while
+  // a short assignment (a test in class) is open, or while an answer was recorded in the last minutes.
+  const all = lists.flatMap(l => l.list);
+  const elsewhere = quietUntil(all, now) !== null || recentlyAnswered(all, now);
+  for (const { course, list } of lists) {
     // Only courses with an open assignment of ours need the extra pages.
-    if (list.some(a => a.mine && (!a.start || a.start <= now) && (!a.end || a.end > now))) {
+    const openNow = a => a.mine && (!a.start || a.start <= now) && (!a.end || a.end > now);
+    if (list.some(openNow)) {
+      // The course is entered only when something there is still unknown: an assignment never seen on the course page,
+      // or a report not yet fully submitted. Tests and reports already submitted need nothing more from it.
+      const needed = list.some(a => openNow(a) && (!known[a.id] || (known[a.id].report && !known[a.id].submitted)));
       let status = null;
-      try { status = await courseStatus(fetchFn, site, course.group_id); } catch { status = null; }
+      if (needed) {
+        if (!elsewhere && await canEnterCourse().catch(() => false)) {
+          try { status = await courseStatus(fetchFn, site, course.group_id); } catch { status = null; }
+        } else skipped = true;
+      }
       if (!status) {
-        // The course page or マイレポート could not be read this time. Opening a form also records an answer time,
-        // so an answer time alone is not proof: treat those as unsubmitted rather than silence a real deadline.
-        for (const a of list) if (a.answered) { a.submitted = false; a.statusUnknown = true; }
+        // The course page or マイレポート could not be read (or must not be opened) this time: use what it said last time.
+        // Without that, opening a form also records an answer time, so an answer time alone is not proof:
+        // treat those as unsubmitted rather than silence a real deadline.
+        for (const a of list) {
+          if (known[a.id]) { restoreStatus(a, known[a.id]); remembered[a.id] = known[a.id]; continue; }
+          if (a.answered) { a.submitted = false; a.statusUnknown = true; }
+        }
         assignments.push(...list);
         continue;
       }
       const { kinds, reported, questions, size } = status;
       for (const a of list) {
         a.kind = kinds.get(a.id) || '';
-        if (a.kind !== 'レポート' && !reported.has(a.id)) continue;
+        if (a.kind !== 'レポート' && !reported.has(a.id)) { remembered[a.id] = rememberStatus(a, false); continue; }
         a.submittedQuestions = [...(reported.get(a.id) || [])].sort((x, y) => x - y);
         a.files = reported.files?.get(a.id) || {};
         const open = a.mine && (!a.start || a.start <= now) && (!a.end || a.end > now);
         // The number of 問 is only visible once an answer record exists (opened at least once).
-        if (open && a.answered) { try { a.questions = await questions(a.id); } catch { a.questions = null; } }
+        // Known from an earlier check: the number of 問 does not change, so its pages are not read again.
+        if (open && a.answered) { try { a.questions = known[a.id]?.questions ?? await questions(a.id); } catch { a.questions = null; } }
         a.submitted = reported.has(a.id) && (!a.questions || a.submittedQuestions.length >= a.questions);
         // Sizes only matter when two 問 carry the same file name.
         a.fileSizes = {};
@@ -279,15 +334,17 @@ export async function collectAssignments({ fetch: fetchFn, site, now }) {
           const named = new Map();
           for (const [q, name] of Object.entries(a.files)) { const key = normalizeName(name); named.set(key, [...(named.get(key) || []), q]); }
           for (const qs of named.values()) if (qs.length > 1) for (const q of qs) {
-            const href = reported.links?.get(a.id)?.[q];
+            const href = reported.links?.get(a.id)?.[q], before = known[a.id];
+            if (before?.files?.[q] === a.files[q] && before?.fileSizes?.[q] != null) { a.fileSizes[q] = before.fileSizes[q]; continue; }
             a.fileSizes[q] = href ? await size(href) : null;
           }
         }
+        remembered[a.id] = rememberStatus(a, true);
       }
     }
     assignments.push(...list);
   }
-  return { assignments, courses: seen };
+  return { assignments, courses: seen, known: remembered, skipped, elsewhere };
 }
 
 export function missingQuestions(a) {
@@ -448,9 +505,11 @@ function assignmentEmbed(a, { site, now, kind }) {
   if (progress) fields.push({ name: '提出状況', value: progress, inline: false });
   return {
     title: `${kind === 'publish' ? '🆕' : '📝'} ${a.name}`.slice(0, 256), url, color: u.color, fields,
-    footer: { text: ['WebClass課題通知', a.kind, kind === 'publish' ? '新しく公開された課題' : '提出すると通知は止まります'].filter(Boolean).join(' | ') }
+    footer: { text: ['WebClass課題通知', a.kind, kind === 'publish' ? '新しく公開された課題' : '提出すると通知は止まります', asOfText(a)].filter(Boolean).join(' | ') }
   };
 }
+// Notices sent while WebClass could not be read come from the last check, which the footer says.
+const asOfText = a => a.asOf ? `${formatJST(a.asOf)}の確認時点の情報` : '';
 function partialEmbed(a, missing, { site, now }) {
   const u = urgency(a.end, now), url = assignmentURL(site, a.id), names = missing.map(n => '問' + n).join('・');
   return {
@@ -545,14 +604,73 @@ export function embedBatches(embeds, { max = 10, limit = EMBED_TOTAL_LIMIT } = {
   return batches;
 }
 
+// Pages the student opens in WebClass themselves (read by webclass-page.js, without any request of the extension's own):
+// マイレポート says which reports were submitted, the course page says which contents are reports.
+// This keeps the status current while a WebClass tab is open and the extension stays out of the courses.
+export const OBSERVED_PAGE = /\/course\.php\/([^/?#]+)\/(my-reports)?$/;
+export function applyObservedPage(state, url, html) {
+  let path;
+  try { path = new URL(url).pathname; } catch { return null; }
+  const m = path.match(OBSERVED_PAGE);
+  if (!m) return null;
+  const courseId = decodeURIComponent(m[1]);
+  const items = (state.lastAssignments?.items || []).filter(a => a.courseId === courseId);
+  if (!items.length) return null;
+  const known = { ...(state.courseStatus || {}) };
+  let changed = false;
+  if (m[2]) {
+    if (!/<table/i.test(String(html))) return null; // Not the list (an error or login page).
+    const reported = parseMyReports(html);
+    for (const a of items) {
+      const before = known[a.id];
+      if (!(before?.report || before?.kind === 'レポート' || a.kind === 'レポート' || reported.has(a.id))) continue;
+      const submittedQuestions = [...(reported.get(a.id) || [])].sort((x, y) => x - y);
+      const questions = before?.questions ?? a.questions ?? null;
+      known[a.id] = { ...(before || {}), kind: before?.kind || a.kind || 'レポート', report: true,
+        submitted: reported.has(a.id) && (!questions || submittedQuestions.length >= questions),
+        submittedQuestions, questions, files: reported.files?.get(a.id) || before?.files || {}, fileSizes: before?.fileSizes || {} };
+      changed = true;
+    }
+  } else {
+    const kinds = parseCoursePage(html);
+    for (const a of items) {
+      const kind = kinds.get(a.id), before = known[a.id];
+      if (!kind || before?.kind === kind) continue;
+      known[a.id] = before ? { ...before, kind, report: kind === 'レポート' || !!before.report }
+        : { kind, report: kind === 'レポート', submitted: kind === 'レポート' ? false : a.submitted, submittedQuestions: a.submittedQuestions || [], questions: a.questions ?? null, files: {}, fileSizes: {} };
+      changed = true;
+    }
+  }
+  if (!changed) return null;
+  // Keep the last check in step too, so deadline reminders sent from it stop for a report submitted meanwhile.
+  const lastItems = state.lastAssignments.items.map(a => known[a.id]?.report
+    ? { ...a, kind: known[a.id].kind || a.kind, submitted: !!known[a.id].submitted, submittedQuestions: known[a.id].submittedQuestions || [] } : a);
+  return { ...state, courseStatus: known, lastAssignments: { ...state.lastAssignments, items: lastItems } };
+}
+
 // A failed automatic re-login (for example when the identity provider wants a password) is retried after this.
 export const RELOGIN_RETRY_MS = 6 * 60 * 60e3;
 
 // relogin(site) restores the WebClass session if it can (the browser's single sign-on) and resolves true when it tried.
 // A check that failed only because the network was not reachable answers retrySoon: true, so the service worker tries again in a
 // few minutes instead of waiting for the next :00/:30 (after sleep the first check usually runs before Wi-Fi is back).
+// activity(site) says how the student is using WebClass in this browser: 'none' (no tab), 'open' (a tab, not in use) or
+// 'active' (answering, or using it right now). WebClass logs a session out when it is used from two places at once, and the
+// extension shares the browser's session. So:
+// - 'open': only the score API is read; courses are not entered (that would give the tab's session another course context).
+// - 'active': WebClass is not contacted at all. The check is tried again in a few minutes, and deadline reminders come from the
+//   last check meanwhile. After MAX_DEFER_MS of continuous use the score API is read once anyway, so nothing is missed for long.
+export const ACTIVE_RETRY_MINUTES = 5;
+export const MAX_DEFER_MS = 2 * 3600e3;
+// Gap between two WebClass requests within one check.
+export const REQUEST_GAP_MS = 500;
+// What is kept of the last check to send deadline reminders while WebClass cannot be read.
+const snapshot = (assignments, time) => assignments.filter(a => a.mine && (!a.end || a.end > time)).map(a => ({
+  id: a.id, courseId: a.courseId, course: a.course, name: a.name, start: a.start, end: a.end, mine: true, submitted: !!a.submitted,
+  kind: a.kind || '', questions: a.questions ?? null, submittedQuestions: a.submittedQuestions || [], timeLimit: a.timeLimit || 0, answeredAt: a.answeredAt ?? null }));
 export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) => fetch(...args), getSite, hasAccess = async () => true, relogin, now = Date.now, wait,
-  isOnline = () => globalThis.navigator?.onLine !== false }) {
+  isOnline = () => globalThis.navigator?.onLine !== false, activity = async () => 'none' }) {
+  const sleep = wait || (ms => new Promise(r => setTimeout(r, ms)));
   let latest, checking, queue = Promise.resolve();
   const serial = fn => { const job = queue.then(fn); queue = job.catch(() => {}); return job; };
   const load = async () => {
@@ -563,7 +681,19 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
     if (content) await postWebhook(fetchFn, url, { content }, wait);
     for (const batch of embedBatches(embeds)) await postWebhook(fetchFn, url, { embeds: batch }, wait);
   };
-  async function check() {
+  // Deadline reminders (and assignments that open) from the last check, for when WebClass cannot be read now.
+  // Partial and duplicate warnings were already given when that check ran.
+  async function remindFromLast(settings, state, time, site) {
+    const last = state.lastAssignments;
+    if (!state.initialized || !Array.isArray(last?.items) || !last.items.length) return state;
+    const items = last.items.map(a => ({ ...a, asOf: last.time }));
+    const { events, state: next } = planNotifications(items, state, settings, time);
+    const sendable = events.filter(e => e.kind === 'remind' || e.kind === 'publish');
+    if (sendable.length) { try { await send(settings.webhookUrl, buildEmbeds(sendable, { site, now: time })); } catch { return state; } }
+    // Only what was actually sent is recorded; everything else waits for a real check.
+    return { ...state, published: next.published, reminded: next.reminded };
+  }
+  async function check({ manual = false } = {}) {
     const { settings, state } = await load(), time = now();
     const status = (patch, next = state) => storage.set({ [NOTIFY_STATE_KEY]: { ...next, lastCheck: time, ...patch } }).then(() => ({ ...patch, lastCheck: time }));
     if (!validWebhook(settings.webhookUrl)) return status({ ok: false, error: 'Webhook URLが未設定です。' });
@@ -576,25 +706,52 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
       if (!state.accessNotified) { try { await send(settings.webhookUrl, [], '⚠️ 拡張機能にWebClassへのアクセスが許可されていないため、課題を確認できません。ChromeでWebClassを開き、拡張機能のアクセスを許可してください。'); } catch {} }
       return status({ ok: false, error }, { ...state, accessNotified: true });
     }
-    let assignments, courses;
+    let assignments, courses, known, skipped;
     latest = undefined;
-    const collect = () => collectAssignments({ fetch: fetchFn, site, now: time });
+    // Asked again before every course, so a tab opened during the check is respected too. If the answer is unknown, assume open.
+    const use = () => activity(site).then(v => (['none', 'open', 'active'].includes(v) ? v : 'open'), () => 'open');
+    const idle = async () => (await use()) === 'none';
+    // A test with a short window may be being answered on any device: stay away from WebClass until it closes.
+    const quiet = manual ? null : quietUntil(state.lastAssignments?.items, time);
+    if (quiet !== null) {
+      const kept = await remindFromLast(settings, state, time, site);
+      await storage.set({ [NOTIFY_STATE_KEY]: { ...kept, quietUntil: quiet } });
+      return { ok: false, deferred: true, retryInMinutes: Math.max(1, Math.ceil((quiet - time) / 60e3) + 1),
+        error: `時間の短い課題（小テストなど）が${formatJST(quiet)}まで受付中のため、それまでWebClassにはアクセスしません（締め切り前の通知は前回の確認結果から送ります）。` };
+    }
+    delete state.quietUntil;
+    if (!manual && (await use()) === 'active') {
+      const since = state.deferredSince ?? time;
+      if (time - since < MAX_DEFER_MS) {
+        const kept = await remindFromLast(settings, state, time, site);
+        await storage.set({ [NOTIFY_STATE_KEY]: { ...kept, deferredSince: since } });
+        return { ok: false, deferred: true, retryInMinutes: ACTIVE_RETRY_MINUTES,
+          error: 'WebClassを使用中のため、確認を後回しにしています（締め切り前の通知は前回の確認結果から送ります）。' };
+      }
+    }
+    delete state.deferredSince; // This check reads WebClass: a later deferral starts counting afresh.
+    const collect = () => collectAssignments({ fetch: fetchFn, site, now: time, canEnterCourse: idle, known: state.courseStatus || {}, pause: () => sleep(REQUEST_GAP_MS) });
     let reloginAt = state.reloginAt;
     try {
-      try { ({ assignments, courses } = await collect()); }
+      try { ({ assignments, courses, known, skipped } = await collect()); }
       catch (error) {
         // Chrome forgets the WebClass session when it quits: sign in again through single sign-on once, then retry.
+        // Never while WebClass is in use: should the login page have been a false alarm, a new session would end the one in use.
+        // A tab merely left open (often restored by Chrome after a restart) has lost the same session, so signing in is safe then.
         const due = !(time - reloginAt < RELOGIN_RETRY_MS);
-        if (!(error instanceof LoginRequiredError) || !relogin || !settings.autoLogin || !due) throw error;
+        if (!(error instanceof LoginRequiredError) || !relogin || !settings.autoLogin || !due || (await use()) === 'active') throw error;
         reloginAt = time;
         if (!await relogin(site).catch(() => false)) throw error;
-        ({ assignments, courses } = await collect());
+        ({ assignments, courses, known, skipped } = await collect());
       }
       latest = { assignments, site, time };
     }
     catch (error) {
-      if (!(error instanceof LoginRequiredError)) { const r = status({ ok: false, error: error.message }); return error.network ? retry(r) : r; }
-      const failed = { ...state, reloginAt };
+      // WebClass could not be read: deadline reminders still go out from the last check (not for a network outage,
+      // which is retried in a few minutes and would not reach Discord either).
+      const base = error.network ? state : await remindFromLast(settings, state, time, site);
+      if (!(error instanceof LoginRequiredError)) { const r = status({ ok: false, error: error.message }, base); return error.network ? retry(r) : r; }
+      const failed = { ...base, reloginAt };
       if (!state.loginNotified) {
         try { await send(settings.webhookUrl, [], '⚠️ WebClassのログインが切れているため課題を確認できません。ChromeでWebClassを一度開いてログインしてください。'); }
         catch (sendError) { return status({ ok: false, error: sendError.message }, failed); }
@@ -605,10 +762,19 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
     try { await send(settings.webhookUrl, buildEmbeds(events, { site, now: time })); }
     catch (error) { const r = status({ ok: false, error: error.message }, { ...state, loginNotified: false }); return error.network ? retry(r) : r; }
     const pending = pendingAssignments(assignments, settings, time).length;
-    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time, settings) }, { ...next, loginNotified: false, accessNotified: false, reloginAt: undefined });
+    return status({ ok: true, error: '', sent: events.length, pending, courses: courseSummary(courses, assignments, time, settings) }, { ...next, courseStatus: known, coursesSkipped: skipped || undefined, lastAssignments: { time, items: snapshot(assignments, time) }, loginNotified: false, accessNotified: false, reloginAt: undefined, deferredSince: undefined, quietUntil: undefined });
   }
   async function sendList() {
     const result = await check(); // One collection serves both the regular check and the list.
+    if (result.deferred) {
+      // WebClass is in use on the computer: answer from the last check instead of reading it now.
+      const { settings, state } = await load(), last = state.lastAssignments, time = now();
+      if (!Array.isArray(last?.items)) return result;
+      const pending = pendingAssignments(last.items, settings, time), listed = listedAssignments(pending, settings, time);
+      try { await send(settings.webhookUrl, buildEmbeds([{ kind: 'summary', title: `未提出の課題（${formatJST(last.time)}の確認時点）`, ...listed }], { site: await getSite(), now: time })); }
+      catch (error) { return { ok: false, error: error.message }; }
+      return { ok: true, pending: pending.length, listed: listed.assignments.length, hidden: listed.hidden, asOf: last.time };
+    }
     if (!result.ok || !latest) return result.ok ? { ok: false, error: '通知がすべてオフです。' } : result;
     const { settings } = await load(), { assignments, site, time } = latest;
     const pending = pendingAssignments(assignments, settings, time), listed = listedAssignments(pending, settings, time);
@@ -618,8 +784,17 @@ export function createAssignmentNotifier({ storage, fetch: fetchFn = (...args) =
   }
   return {
     // Checks share one run; a list request waits for it and then sends its own list.
-    check() { checking ||= serial(check).finally(() => { checking = undefined; }); return checking; },
+    check(options) { checking ||= serial(() => check(options)).finally(() => { checking = undefined; }); return checking; },
     list() { return serial(sendList); },
+    // A WebClass page the student opened (see applyObservedPage). Resolves true when it changed what is known.
+    observe(url, html) {
+      return serial(async () => {
+        const { state } = await load(), next = applyObservedPage(state, url, html);
+        if (!next) return false;
+        await storage.set({ [NOTIFY_STATE_KEY]: next });
+        return true;
+      });
+    },
     async sendTest() {
       const { settings } = await load();
       if (!validWebhook(settings.webhookUrl)) return { ok: false, error: 'Webhook URLが未設定です。' };
